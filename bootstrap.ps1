@@ -128,5 +128,5 @@ foreach ($m in 'gemini-4-hydrogen', 'gemini-4-argon', 'gemini-4-carbon') {
 }
 
 Say 'Done. Try:'
-Write-Host '  docker compose exec -T orchestrator python /app/orchestrator.py run "Create hello.py that prints hi, then run it"'
+Write-Host '  .\agent.bat run "Create hello.py that prints hi, then run it"'
 Write-Host "  or the HTTP API on http://127.0.0.1:$(if ($envMap['API_PORT']) { $envMap['API_PORT'] } else { '3000' })  (see docs/files.md)"

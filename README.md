@@ -87,8 +87,12 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
   .\bootstrap.bat          # lần đầu sẽ tạo .env rồi dừng lại
   notepad .env             # điền GEMINI_API_KEY
   .\bootstrap.bat
-  docker compose exec -T orchestrator python /app/orchestrator.py run "Create hello.py printing hi, run it"
+  .\agent.bat run "Create hello.py printing hi, run it"
+  .\agent.bat run "Chạy test và sửa lỗi" --workspace C:\code\myapp --policy python
+  .\agent.bat run "Tóm tắt" --input .\report.pdf --input .\data.csv
+  .\agent.bat config; .\agent.bat status <task-id>
   ```
+  `agent.bat`/`agent.ps1` có cùng các lệnh và cờ với `./agent`. File đầu vào được đóng gói bằng `tar.exe` (có sẵn từ Windows 10) vào `results\.incoming\`, không đi qua pipe, vì PowerShell 5.1 làm hỏng dữ liệu nhị phân khi pipe giữa hai lệnh native. Nếu prompt có dấu `"`, hãy chạy `.\agent.ps1` trực tiếp trong PowerShell thay vì qua `.bat`.
   Bootstrap tự chuẩn hoá `.env` (bỏ BOM, đổi CRLF thành LF) nếu bạn sửa file bằng Notepad. `.gitattributes` giữ đúng kiểu xuống dòng cho các file khi clone trên Windows.
 - **Windows (WSL2):** cũng có thể chạy `./bootstrap.sh` và `./agent` trong shell WSL2. Khi đó bật *Settings → Resources → WSL integration* cho distro và clone repo vào `~/` của WSL.
 - `DOCKER_GID` và `GATEWAY_UID` do bootstrap **tự xác định**: nó đọc quyền của `docker.sock` từ bên trong một container, vì trên Docker Desktop socket nằm trong VM chứ không phải trên host. Nếu socket không cho group ghi, gateway sẽ chạy bằng root trong container của nó.
