@@ -1,0 +1,47 @@
+# Policy: python
+# LLM + PyPI. For Python projects that need `pip install` (inside a venv).
+#
+# Filesystem: writable only /sandbox (workspace, pi state) and /tmp.
+# Network rules can be changed live: openshell policy set <sandbox> --policy <file> --wait
+version: 1
+
+landlock:
+  compatibility: best_effort
+
+process:
+  run_as_user: "1500"
+  run_as_group: "1500"
+
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /lib, /etc, /bin, /opt]
+  read_write: [/sandbox, /tmp]
+
+network_policies:
+  # LLM: Gemini API. Key injected by the gateway provider (x-goog-api-key).
+  gemini_api:
+    endpoints:
+      - host: generativelanguage.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/local/bin/node
+
+  # pip install from PyPI (GET only). Use a venv: python3 -m venv .venv
+  pypi:
+    endpoints:
+      - host: pypi.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: files.pythonhosted.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/bin/python3.11
+      - path: /usr/bin/python3

@@ -29,37 +29,40 @@ docker compose (máy Linux có Docker Engine >= 28)
 
 ### Luồng 1 task
 
-1. Orchestrator (tuỳ chọn) `git clone` repo ở phía mình, sandbox không cần quyền GitHub.
-2. `openshell sandbox create --from tqt-sandbox:0.1.0 --policy policies/coding.yaml --provider gemini --detach`.
-3. Đẩy workspace vào `/sandbox/work` bằng stream `tar` qua `sandbox exec`.
-4. `pi --mode json --no-session --provider google --model <model> "<prompt>"`, event lưu vào `events.jsonl`.
-5. Kéo `/sandbox/work` về `results/tasks/<id>/output/`, rồi xoá sandbox.
+1. Chọn `profile` (harness), `policy` và `model`. Thứ tự ưu tiên: tham số của request, rồi `profile.json`, rồi `.env`.
+2. Stage đầu vào vào `results/tasks/<id>/work/`: file upload, `--workspace`, `--input`, hoặc `--repo` (orchestrator tự clone).
+3. `openshell sandbox create --from tqt-sandbox:0.2.0 --policy policies/<policy>.yaml --provider gemini --detach`.
+4. Đẩy `harness/_shared` + `harness/<profile>` vào `/sandbox/.pi/agent`, và workspace vào `/sandbox/work` (stream `tar` qua `sandbox exec`).
+5. `pi --mode json --no-session --model <model> "<prompt>"`, event lưu vào `events.jsonl`.
+6. Kéo `/sandbox/work` về `results/tasks/<id>/output/`, rồi xoá sandbox.
 
 ## Chọn model
 
 | Model | Vai trò | Ghi chú |
 |---|---|---|
-| `gemini-4-hydrogen` | Mặc định khi dev, sub-agent, task đơn giản | Có free tier, rẻ, nhanh |
-| `gemini-4-argon` | Agent chính khi chạy thật | Frontier mặc định |
-| `gemini-4-carbon` | Escalate khi fail 2 lần / task khó | Chỉ tier trả phí, tốn thinking token |
+| `gemini-4-hydrogen` | **Mặc định cho mọi profile và task** | Có free tier, rẻ, nhanh |
+| `gemini-4-argon` | Chỉ dùng khi chỉ định `--model gemini-4-argon` | Mạnh hơn, đắt hơn |
+| `gemini-4-carbon` | Chỉ dùng khi chỉ định, cho task khó hoặc khi Hydrogen fail lặp lại | Chỉ có ở tier trả phí, tốn thinking token |
 
-Escalate một bậc, chỉ khi có bằng chứng (fail, check đỏ). Đặt hạn mức chi phí mỗi task.
+Model được chọn theo thứ tự: `--model` của request, rồi `model` trong `harness/<profile>/profile.json` (hiện không profile nào đặt), rồi `DEFAULT_MODEL` trong `.env` (= hydrogen).
+Chỉ nâng model khi có bằng chứng (task fail, check đỏ).
 
 ## Cấu trúc repo
 
 ```
 tqt-safety-agent/
 ├── docker-compose.yml
-├── .env.example            # GEMINI_API_KEY, model mặc định, port
-├── bootstrap.sh            # setup 1 lần (idempotent)
-├── agent                   # CLI wrapper: ./agent run "<prompt>"
-├── gateway/gateway.toml.tmpl   # config gateway (render ra gateway.toml)
-├── orchestrator/           # Dockerfile + orchestrator.py
-├── sandbox-image/          # Dockerfile: node 22 + pi + git/python3/ripgrep
-├── policies/coding.yaml    # policy sandbox (deny-all + Gemini)
-├── providers/gemini-aistudio.yaml  # provider profile AI Studio
-├── pi-config/              # models.json, AGENTS.md, settings.json cho pi
-└── results/                # output task (gitignored)
+├── .env.example                 # GEMINI_API_KEY, model mặc định, port, giới hạn
+├── bootstrap.sh                 # setup 1 lần (idempotent)
+├── agent                        # CLI wrapper
+├── gateway/gateway.toml.tmpl    # config gateway (render ra gateway.toml)
+├── orchestrator/                # HTTP API + CLI (Python stdlib)
+├── sandbox-image/               # node 22 + pi + git/python3/pip/ripgrep/jq/make
+├── policies/                    # 6 template: offline, node, python, git-readonly, full-dev, web-research
+├── harness/                     # cấu hình pi: _shared/ + profile (default, security-review)
+├── providers/gemini-aistudio.yaml
+├── docs/                        # files.md, policies.md, harness.md
+└── results/                     # uploads + output task (gitignored)
 ```
 
 ## Cài trên máy mới
@@ -78,19 +81,29 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
 ## Sử dụng
 
 ```bash
-# CLI (đồng bộ, in JSON kết quả)
+./agent config                                   # profile / policy / model hiện có
 ./agent run "Viết hàm fibonacci + test, chạy test"
-./agent run "Sửa bug trong README" --repo https://github.com/user/repo --model gemini-4-argon
-./agent status <task-id>
-
-# HTTP API (bất đồng bộ), chỉ trên 127.0.0.1
-curl -X POST localhost:3000/tasks -d '{"prompt":"...","model":"gemini-4-argon","repo":"https://..."}'
-curl localhost:3000/tasks/<id>
+./agent run "Chạy test và sửa lỗi" --workspace ~/code/myapp --policy python
+./agent run "Tóm tắt" --input ./report.pdf --input ./data.csv
+./agent run "Review bảo mật" --workspace ./myapp --profile security-review
+./agent status <task-id>     # hoặc: ./agent logs <task-id>
 ```
 
-Mỗi task: `results/tasks/<id>/{status.json, events.jsonl, stderr.log, output/}`.
+HTTP API (`127.0.0.1:3000`; từ máy khác dùng `ssh -L 3000:127.0.0.1:3000 user@server` hoặc Tailscale):
 
-Từ máy khác: `ssh -L 3000:127.0.0.1:3000 user@server` (hoặc Tailscale), không public port.
+| Method | Path | Mô tả |
+|---|---|---|
+| `GET` | `/config` | Danh sách profile, policy, model |
+| `POST` | `/uploads` | Body là tar/tar.gz, hoặc raw file kèm `?filename=`. Trả về `upload_id` |
+| `POST` | `/tasks` | `{"prompt", "profile"?, "policy"?, "model"?, "thinking"?, "upload_id"?, "repo"?}` |
+| `GET` | `/tasks/<id>` | `status.json` |
+| `GET` | `/tasks/<id>/events` | Event JSONL của pi |
+| `GET` | `/tasks/<id>/output.tar.gz` | Workspace sau khi task chạy xong |
+
+Hướng dẫn chi tiết:
+- [docs/files.md](docs/files.md): upload file/thư mục, lấy kết quả
+- [docs/policies.md](docs/policies.md): các policy template, cách viết và kiểm tra policy mới
+- [docs/harness.md](docs/harness.md): context, skill, extension, prompt template, profile
 
 ## Bảo mật
 
@@ -109,4 +122,4 @@ Từ máy khác: `ssh -L 3000:127.0.0.1:3000 user@server` (hoặc Tailscale), kh
 - `sandbox upload/download` lỗi với Docker driver, nên dùng stream `tar` qua `sandbox exec`.
 - ENV của image không được truyền vào `sandbox exec`, nên orchestrator truyền `--env` cho pi.
 - Chạy pi với `stdin=/dev/null`. Nếu không, pi chờ stdin và task bị treo.
-- Mở thêm mạng cho một loại task: sao chép `policies/coding.yaml` rồi bỏ comment `npm_registry`, hoặc thêm rule mới.
+- Mở thêm mạng cho một loại task: xem [docs/policies.md](docs/policies.md).

@@ -1,0 +1,69 @@
+# Policy: web-research
+# LLM + read-only access to a fixed list of documentation sites.
+#
+# Filesystem: writable only /sandbox (workspace, pi state) and /tmp.
+# Network rules can be changed live: openshell policy set <sandbox> --policy <file> --wait
+version: 1
+
+landlock:
+  compatibility: best_effort
+
+process:
+  run_as_user: "1500"
+  run_as_group: "1500"
+
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /lib, /etc, /bin, /opt]
+  read_write: [/sandbox, /tmp]
+
+network_policies:
+  # LLM: Gemini API. Key injected by the gateway provider (x-goog-api-key).
+  gemini_api:
+    endpoints:
+      - host: generativelanguage.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/local/bin/node
+
+  # Read-only documentation sites. Add hosts here; there is no wildcard egress.
+  docs_read_only:
+    endpoints:
+      - host: docs.python.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: developer.mozilla.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: en.wikipedia.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: raw.githubusercontent.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: pkg.go.dev
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: docs.rs
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/bin/curl
+      - path: /usr/local/bin/node
+      - path: /usr/bin/python3.11
+      - path: /usr/bin/python3

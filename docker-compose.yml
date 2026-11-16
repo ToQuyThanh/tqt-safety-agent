@@ -60,7 +60,7 @@ services:
       dockerfile: orchestrator/Dockerfile
       args:
         OPENSHELL_VERSION: *osver
-    image: tqt-orchestrator:0.1.0
+    image: tqt-orchestrator:0.2.0
     restart: unless-stopped
     # Run as the host user so ./results stays owned by you, not root.
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
@@ -68,7 +68,7 @@ services:
     env_file: .env
     environment:
       OPENSHELL_GATEWAY_URL: http://gateway:8080
-      SANDBOX_IMAGE: tqt-sandbox:0.1.0
+      SANDBOX_IMAGE: tqt-sandbox:0.2.0
       DATA_DIR: /data
       HOME: /tmp/home   # created at runtime, owned by HOST_UID (CLI config lives here)
     ports:
@@ -77,13 +77,14 @@ services:
       - ./results:/data   # task status, pi events, downloaded workspace
       - ./policies:/app/policies:ro
       - ./providers:/app/providers:ro
+      - ./harness:/app/harness:ro
 
   # Build-only service: produces the image the gateway launches as a sandbox.
   sandbox-image:
     build:
       context: .
       dockerfile: sandbox-image/Dockerfile
-    image: tqt-sandbox:0.1.0
+    image: tqt-sandbox:0.2.0
     entrypoint: ["true"]
     restart: "no"
     profiles: ["build"]

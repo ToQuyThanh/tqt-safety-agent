@@ -1,0 +1,31 @@
+{
+  "defaultProvider": "google",
+  "defaultThinkingLevel": "medium",
+  "modelThinkingLevels": {
+    "google/gemini-4-hydrogen": "low",
+    "google/gemini-4-argon": "medium",
+    "google/gemini-4-carbon": "high"
+  },
+  "enabledModels": ["google/gemini-4-*"],
+
+  "defaultProjectTrust": "never",
+
+  "quietStartup": true,
+
+  "retry": {
+    "enabled": true,
+    "maxRetries": 4,
+    "baseDelayMs": 3000,
+    "maxAgentDelayMs": 60000,
+    "provider": {
+      "maxRetries": 3,
+      "maxRetryDelayMs": 60000
+    }
+  },
+
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000
+  }
+}

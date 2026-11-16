@@ -1,0 +1,31 @@
+# Policy: offline
+# LLM only. No other network. Default; use for reviews, refactors, anything that
+# does not need to download dependencies.
+#
+# Filesystem: writable only /sandbox (workspace, pi state) and /tmp.
+# Network rules can be changed live: openshell policy set <sandbox> --policy <file> --wait
+version: 1
+
+landlock:
+  compatibility: best_effort
+
+process:
+  run_as_user: "1500"
+  run_as_group: "1500"
+
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /lib, /etc, /bin, /opt]
+  read_write: [/sandbox, /tmp]
+
+network_policies:
+  # LLM: Gemini API. Key injected by the gateway provider (x-goog-api-key).
+  gemini_api:
+    endpoints:
+      - host: generativelanguage.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/local/bin/node

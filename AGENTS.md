@@ -12,7 +12,7 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 
 1. **Không bao giờ đưa secret vào sandbox.** `GEMINI_API_KEY` chỉ nằm ở `.env` → service `gateway`.
    Không hardcode key, không log key, không commit `.env`.
-2. **Policy mặc định là deny-all.** Mọi thay đổi trong `policies/` mở thêm quyền (FS ghi, host mạng,
+2. **Policy mặc định là deny-all (`offline`).** Mọi thay đổi trong `policies/` mở thêm quyền (FS ghi, host mạng,
    binary) phải có comment giải thích lý do. Không dùng wildcard host (`*`) trừ khi được yêu cầu rõ.
 3. **Không mở egress trực tiếp tới `generativelanguage.googleapis.com` từ sandbox**; LLM call đi qua
    inference routing của gateway.
@@ -27,8 +27,9 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 |---|---|
 | `orchestrator/` | Service điều khiển: tạo/huỷ sandbox, chạy `pi --mode json`, lưu kết quả vào `results/` |
 | `sandbox-image/` | Dockerfile của sandbox: base + pi + toolchain |
-| `policies/` | Policy OpenShell (YAML): `coding.yaml` (deny-all + Gemini); thêm file cho loại task khác |
-| `pi-config/` | Cấu hình pi bên trong sandbox: `models.json`, `AGENTS.md`, `settings.json` |
+| `policies/` | Policy OpenShell (YAML), mỗi file một template. Mặc định `offline` (chỉ Gemini) |
+| `harness/` | Cấu hình pi: `_shared/` (settings, models, context, skills, extensions) + overlay theo profile |
+| `docs/` | Hướng dẫn: upload file, policy, harness |
 | `providers/` | Provider profile OpenShell (Gemini AI Studio) |
 | `gateway/` | Template config gateway (`gateway.toml.tmpl`, render bởi bootstrap) |
 | `bootstrap.sh` | Setup idempotent: build, khởi động, đăng ký provider, xác minh model ID |
@@ -36,7 +37,8 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 
 ## Model
 
-- Dev/test: `gemini-4-hydrogen`. Production mặc định: `gemini-4-argon`. Escalate: `gemini-4-carbon`.
+- Mặc định ở mọi nơi là `gemini-4-hydrogen` (`DEFAULT_MODEL`). Profile không đặt `model` riêng.
+  Argon và Carbon chỉ dùng khi người dùng chỉ định rõ `--model`.
 - Code chọn model phải đọc từ config/env, không hardcode rải rác.
 - Xử lý 429 bằng retry + exponential backoff; giới hạn số sandbox song song.
 

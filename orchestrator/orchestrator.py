@@ -1,33 +1,56 @@
-"""Minimal orchestrator: one task = one ephemeral OpenShell sandbox running pi.
+"""Orchestrator: one task = one ephemeral OpenShell sandbox running pi.
 
 Usage:
-  orchestrator.py serve                         HTTP API on :3000
-  orchestrator.py setup                         register gateway + provider profile
-  orchestrator.py run "<prompt>" [--repo URL] [--model ID]
+  orchestrator.py serve        HTTP API on :3000 (see docs/api.md)
+  orchestrator.py setup        register gateway + Gemini provider
+  orchestrator.py config       print available profiles / policies / models
+  orchestrator.py run "<prompt>" [--profile P] [--policy P] [--model M]
+                  [--thinking L] [--repo URL] [--input-tar -|FILE]
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import IO
+from urllib.parse import parse_qs, urlparse
 
 GATEWAY_URL = os.environ.get("OPENSHELL_GATEWAY_URL", "http://gateway:8080")
-SANDBOX_IMAGE = os.environ.get("SANDBOX_IMAGE", "tqt-sandbox:0.1.0")
+SANDBOX_IMAGE = os.environ.get("SANDBOX_IMAGE", "tqt-sandbox:0.2.0")
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
-POLICY = os.environ.get("SANDBOX_POLICY", "/app/policies/coding.yaml")
-PROFILE = os.environ.get("PROVIDER_PROFILE", "/app/providers/gemini-aistudio.yaml")
+POLICY_DIR = Path(os.environ.get("POLICY_DIR", "/app/policies"))
+HARNESS_DIR = Path(os.environ.get("HARNESS_DIR", "/app/harness"))
+PROVIDER_PROFILE = os.environ.get("PROVIDER_PROFILE", "/app/providers/gemini-aistudio.yaml")
 PROVIDER_NAME = "gemini"
+DEFAULT_PROFILE = os.environ.get("DEFAULT_PROFILE", "default")
 DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "gemini-4-hydrogen")
 ALLOWED_MODELS = {"gemini-4-hydrogen", "gemini-4-argon", "gemini-4-carbon"}
+THINKING_LEVELS = {"off", "minimal", "low", "medium", "high"}
 TIMEOUT = int(os.environ.get("TASK_TIMEOUT_SECONDS", "1800"))
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "200")) * 1024 * 1024
 SLOTS = threading.BoundedSemaphore(int(os.environ.get("MAX_PARALLEL_SANDBOXES", "2")))
+
+SANDBOX_WORK = "/sandbox/work"
+SANDBOX_AGENT_DIR = "/sandbox/.pi/agent"
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")  # profile / policy names
+ID_RE = re.compile(r"^[a-f0-9]{12}$")                # task / upload ids
+# Image ENV is not propagated to `sandbox exec`, so pass pi's settings explicitly.
+PI_ENV = [a for kv in (f"PI_CODING_AGENT_DIR={SANDBOX_AGENT_DIR}", "PI_OFFLINE=1", "HOME=/sandbox")
+          for a in ("--env", kv)]
+
+
+class TaskError(ValueError):
+    """Invalid task request (reported as HTTP 400 / CLI error)."""
 
 
 def sh(*args: str, check: bool = True, **kw) -> subprocess.CompletedProcess:
@@ -36,6 +59,8 @@ def sh(*args: str, check: bool = True, **kw) -> subprocess.CompletedProcess:
         kw["stdout"] = sys.stderr  # keep our own stdout clean (JSON result)
     return subprocess.run(args, check=check, text=True, **kw)
 
+
+# --------------------------------------------------------------------------- setup
 
 def ensure_gateway() -> None:
     sh("openshell", "gateway", "add", GATEWAY_URL, "--local", "--name", "compose",
@@ -46,11 +71,12 @@ def ensure_gateway() -> None:
 def setup() -> None:
     ensure_gateway()
     sh("openshell", "status")
-    sh("openshell", "provider", "profile", "lint", "-f", PROFILE)
-    sh("openshell", "provider", "profile", "import", "-f", PROFILE, "--global", check=False)
+    sh("openshell", "provider", "profile", "lint", "-f", PROVIDER_PROFILE)
+    sh("openshell", "provider", "profile", "import", "-f", PROVIDER_PROFILE, "--global",
+       check=False, capture_output=True)  # fails harmlessly when already imported
     if not os.environ.get("GEMINI_API_KEY"):
         sys.exit("GEMINI_API_KEY is empty; set it in .env")
-    # Reads $GEMINI_API_KEY from this process env; value never leaves the gateway.
+    # Reads $GEMINI_API_KEY from this process env; the value never leaves the gateway.
     existing = sh("openshell", "provider", "get", PROVIDER_NAME, check=False, capture_output=True)
     if existing.returncode != 0:
         sh("openshell", "provider", "create", "--name", PROVIDER_NAME,
@@ -59,145 +85,327 @@ def setup() -> None:
         sh("openshell", "provider", "update", PROVIDER_NAME, "--credential", "GEMINI_API_KEY")
 
 
-def run_task(task_id: str, prompt: str, model: str = DEFAULT_MODEL, repo: str | None = None) -> dict:
+# --------------------------------------------------------------------------- config
+
+def list_policies() -> list[str]:
+    return sorted(p.stem for p in POLICY_DIR.glob("*.yaml") if NAME_RE.match(p.stem))
+
+
+def list_profiles() -> dict[str, dict]:
+    out = {}
+    for d in sorted(HARNESS_DIR.iterdir()):
+        if d.is_dir() and NAME_RE.match(d.name):
+            out[d.name] = load_profile(d.name)
+    return out
+
+
+def load_profile(name: str) -> dict:
+    if not NAME_RE.match(name) or not (HARNESS_DIR / name).is_dir():
+        raise TaskError(f"unknown profile {name!r}; available: {sorted(list_profiles())}")
+    f = HARNESS_DIR / name / "profile.json"
+    return json.loads(f.read_text()) if f.exists() else {}
+
+
+def resolve_options(profile: str | None, policy: str | None, model: str | None,
+                    thinking: str | None) -> dict:
+    """Request value > profile.json > env default."""
+    profile = profile or DEFAULT_PROFILE
+    prof = load_profile(profile)
+    policy = policy or prof.get("policy") or "offline"
+    model = model or prof.get("model") or DEFAULT_MODEL
+    thinking = thinking or prof.get("thinking")
+    if policy not in list_policies():
+        raise TaskError(f"unknown policy {policy!r}; available: {list_policies()}")
     if model not in ALLOWED_MODELS:
-        raise ValueError(f"model must be one of {sorted(ALLOWED_MODELS)}")
-    task_dir = DATA_DIR / "tasks" / task_id
-    work = task_dir / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    status = {"id": task_id, "model": model, "status": "running", "started": time.time()}
-    write_status(task_dir, status)
-
-    if repo:  # clone on the orchestrator side so the sandbox needs no GitHub egress
-        sh("git", "clone", "--depth", "1", repo, str(work / "repo"))
-
-    name = f"task-{task_id}"
-    with SLOTS:
-        try:
-            sh("openshell", "sandbox", "create", "--name", name, "--from", SANDBOX_IMAGE,
-               "--policy", POLICY, "--provider", PROVIDER_NAME, "--detach",
-               "--", "sleep", "infinity")
-            if any(work.iterdir()):
-                push_dir(name, work)
-            with open(task_dir / "events.jsonl", "w") as events, open(task_dir / "stderr.log", "w") as err:
-                proc = sh("openshell", "sandbox", "exec", "-n", name, "--workdir", "/sandbox/work",
-                          "--timeout", str(TIMEOUT), *PI_ENV, "--",
-                          "pi", "--mode", "json", "--no-session",
-                          "--provider", "google", "--model", model, prompt,
-                          check=False, stdin=subprocess.DEVNULL,  # else pi waits on piped stdin
-                          stdout=events, stderr=err, timeout=TIMEOUT + 60)
-            out = task_dir / "output"
-            pull_dir(name, out)
-            summary, llm_error = final_text(task_dir / "events.jsonl")
-            ok = proc.returncode == 0 and not llm_error
-            status.update(status="done" if ok else "failed", exit_code=proc.returncode,
-                          summary=summary, error=llm_error)
-        except Exception as exc:  # noqa: BLE001 - report every failure in status
-            status.update(status="error", error=str(exc))
-        finally:
-            sh("openshell", "sandbox", "delete", name, check=False)
-    status["finished"] = time.time()
-    write_status(task_dir, status)
-    return status
+        raise TaskError(f"model must be one of {sorted(ALLOWED_MODELS)}")
+    if thinking is not None and thinking not in THINKING_LEVELS:
+        raise TaskError(f"thinking must be one of {sorted(THINKING_LEVELS)}")
+    return {"profile": profile, "policy": policy, "model": model, "thinking": thinking}
 
 
-# Image ENV is not propagated to `sandbox exec`, so pass pi's settings explicitly.
-PI_ENV = [a for kv in ("PI_CODING_AGENT_DIR=/sandbox/.pi/agent", "PI_OFFLINE=1", "HOME=/sandbox")
-          for a in ("--env", kv)]
+# --------------------------------------------------------------------------- files
+
+class LimitedReader:
+    """Reads at most `limit` bytes from a socket file, then reports EOF.
+    Without it, a decompressor asking for a full block would block forever
+    waiting on a client that already sent everything."""
+
+    def __init__(self, raw: IO[bytes], limit: int):
+        self.raw, self.left = raw, limit
+
+    def read(self, n: int = -1) -> bytes:
+        if self.left <= 0:
+            return b""
+        n = self.left if n is None or n < 0 else min(n, self.left)
+        data = self.raw.read(n)
+        self.left -= len(data)
+        return data
 
 
-def push_dir(name: str, src: Path) -> None:
-    """Copy a local dir into /sandbox/work via a tar stream over `sandbox exec`.
-    (`sandbox upload/download` failed against the Docker driver in 0.1.8.)"""
-    tar = subprocess.Popen(["tar", "-C", str(src), "-cf", "-", "."], stdout=subprocess.PIPE)
+def safe_extract(stream: IO[bytes], dest: Path) -> int:
+    """Extract a (optionally compressed) tar stream; rejects links/absolute/.. paths.
+    Returns total bytes written."""
+    dest.mkdir(parents=True, exist_ok=True)
+    total = 0
+    with tarfile.open(fileobj=stream, mode="r|*") as tar:
+        for member in tar:
+            total += max(member.size, 0)
+            if total > MAX_UPLOAD_BYTES:
+                raise TaskError(f"upload exceeds {MAX_UPLOAD_BYTES // 2**20} MB")
+            tar.extract(member, dest, filter="data")
+    return total
+
+
+def save_upload(stream: IO[bytes], length: int, filename: str | None) -> str:
+    """Store an upload: a tar(.gz) archive, or a single file when filename is given."""
+    if length > MAX_UPLOAD_BYTES:
+        raise TaskError(f"upload exceeds {MAX_UPLOAD_BYTES // 2**20} MB")
+    upload_id = uuid.uuid4().hex[:12]
+    dest = DATA_DIR / "uploads" / upload_id
+    try:
+        if filename:
+            name = Path(filename).name
+            if not name or name.startswith("."):
+                raise TaskError("invalid filename")
+            dest.mkdir(parents=True)
+            with open(dest / name, "wb") as f:
+                remaining = length
+                while remaining > 0:
+                    chunk = stream.read(min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+        else:
+            safe_extract(stream, dest)
+    except (tarfile.TarError, OSError, TaskError) as exc:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise TaskError(f"bad upload: {exc}") from exc
+    return upload_id
+
+
+def push_dir(name: str, src: Path, dest: str = SANDBOX_WORK, exclude: tuple[str, ...] = ()) -> None:
+    """Copy a local dir into the sandbox via a tar stream over `sandbox exec`.
+    (`sandbox upload/download` fail against the Docker driver in 0.1.8.)"""
+    excl = [f"--exclude=./{e}" for e in exclude]
+    tar = subprocess.Popen(["tar", "-C", str(src), *excl, "-cf", "-", "."], stdout=subprocess.PIPE)
     sh("openshell", "sandbox", "exec", "-n", name, "--no-tty", "--",
-       "tar", "-C", "/sandbox/work", "-xf", "-", stdin=tar.stdout)
+       "sh", "-c", f'mkdir -p "{dest}" && tar -C "{dest}" -xf -', stdin=tar.stdout)
     tar.wait()
 
 
 def pull_dir(name: str, dest: Path) -> None:
     """Copy /sandbox/work back out via a tar stream."""
     dest.mkdir(parents=True, exist_ok=True)
+    # Skip bulky, regenerable dirs (dependencies, caches).
+    excl = [f"--exclude={d}" for d in (".venv", "node_modules", "__pycache__", ".pytest_cache")]
     exp = subprocess.Popen(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--",
-                            "tar", "-C", "/sandbox/work", "-cf", "-", "."], stdout=subprocess.PIPE)
-    subprocess.run(["tar", "-C", str(dest), "-xf", "-"], stdin=exp.stdout, check=False)
+                            "tar", "-C", SANDBOX_WORK, *excl, "-cf", "-", "."], stdout=subprocess.PIPE)
+    subprocess.run(["tar", "-C", str(dest), "--no-same-owner", "-xf", "-"], stdin=exp.stdout, check=False)
     exp.wait()
 
 
-def final_text(events_file: Path) -> tuple[str, str | None]:
-    """(last assistant text, last LLM error) from pi JSON events."""
-    text, error = "", None
+# --------------------------------------------------------------------------- tasks
+
+def new_task(prompt: str, opts: dict, repo: str | None = None, upload_id: str | None = None) -> str:
+    """Validate, create the task dir with inputs staged in work/, return task id."""
+    if not prompt.strip():
+        raise TaskError("prompt is empty")
+    if repo and not re.match(r"^https://[\w.-]+/[\w./-]+$", repo):
+        raise TaskError("repo must be an https:// git URL")
+    if upload_id and not (ID_RE.match(upload_id) and (DATA_DIR / "uploads" / upload_id).is_dir()):
+        raise TaskError(f"unknown upload_id {upload_id!r}")
+    task_id = uuid.uuid4().hex[:12]
+    task_dir = DATA_DIR / "tasks" / task_id
+    work = task_dir / "work"
+    work.mkdir(parents=True)
+    if upload_id:
+        shutil.copytree(DATA_DIR / "uploads" / upload_id, work, dirs_exist_ok=True)
+    write_status(task_dir, {"id": task_id, "status": "queued", "prompt": prompt[:500],
+                            "repo": repo, "upload_id": upload_id, **opts, "created": time.time()})
+    return task_id
+
+
+def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None) -> dict:
+    task_dir = DATA_DIR / "tasks" / task_id
+    work = task_dir / "work"
+    status = json.loads((task_dir / "status.json").read_text())
+    name = f"task-{task_id}"
+    with SLOTS:
+        status.update(status="running", started=time.time())
+        write_status(task_dir, status)
+        try:
+            if repo:  # clone on the orchestrator side so the sandbox needs no GitHub egress
+                sh("git", "clone", "--depth", "1", repo, str(work / "repo"))
+            sh("openshell", "sandbox", "create", "--name", name, "--from", SANDBOX_IMAGE,
+               "--policy", str(POLICY_DIR / f"{opts['policy']}.yaml"),
+               "--provider", PROVIDER_NAME, "--detach", "--", "sleep", "infinity")
+            # Harness: shared config first, then the profile overlay (same name wins).
+            push_dir(name, HARNESS_DIR / "_shared", SANDBOX_AGENT_DIR)
+            push_dir(name, HARNESS_DIR / opts["profile"], SANDBOX_AGENT_DIR, exclude=("profile.json",))
+            if any(work.iterdir()):
+                push_dir(name, work)
+            pi = ["pi", "--mode", "json", "--no-session", "--provider", "google", "--model", opts["model"]]
+            if opts.get("thinking"):
+                pi += ["--thinking", opts["thinking"]]
+            with open(task_dir / "events.jsonl", "w") as events, open(task_dir / "stderr.log", "w") as err:
+                proc = sh("openshell", "sandbox", "exec", "-n", name, "--workdir", SANDBOX_WORK,
+                          "--timeout", str(TIMEOUT), *PI_ENV, "--", *pi, prompt,
+                          check=False, stdin=subprocess.DEVNULL,  # else pi waits on piped stdin
+                          stdout=events, stderr=err, timeout=TIMEOUT + 60)
+            pull_dir(name, task_dir / "output")
+            summary, llm_error, usage = parse_events(task_dir / "events.jsonl")
+            ok = proc.returncode == 0 and not llm_error
+            status.update(status="done" if ok else "failed", exit_code=proc.returncode,
+                          summary=summary, error=llm_error, usage=usage)
+        except Exception as exc:  # noqa: BLE001 - report every failure in status
+            status.update(status="error", error=str(exc))
+        finally:
+            sh("openshell", "sandbox", "delete", name, check=False, capture_output=True)
+    status["finished"] = time.time()
+    write_status(task_dir, status)
+    return status
+
+
+def parse_events(events_file: Path) -> tuple[str, str | None, dict]:
+    """(last assistant text, last LLM error, summed token usage) from pi JSON events."""
+    text, error, usage = "", None, {"input": 0, "output": 0, "cost": 0.0}
     for line in events_file.read_text(errors="replace").splitlines():
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if ev.get("type") == "message_end":
-            msg = ev.get("message") or {}
-            if msg.get("role") == "assistant":
-                if msg.get("stopReason") == "error":
-                    error = (msg.get("errorMessage") or "LLM error")[:2000]
-                parts = [c.get("text", "") for c in msg.get("content", []) if c.get("type") == "text"]
-                text = "".join(parts) or text
-    return text, error
+        if ev.get("type") != "message_end":
+            continue
+        msg = ev.get("message") or {}
+        if msg.get("role") != "assistant":
+            continue
+        u = msg.get("usage") or {}
+        usage["input"] += u.get("input", 0)
+        usage["output"] += u.get("output", 0)
+        usage["cost"] += (u.get("cost") or {}).get("total", 0.0)
+        if msg.get("stopReason") == "error":
+            error = (msg.get("errorMessage") or "LLM error")[:2000]
+        parts = [c.get("text", "") for c in msg.get("content", []) if c.get("type") == "text"]
+        text = "".join(parts) or text
+    return text, error, usage
 
 
 def write_status(task_dir: Path, status: dict) -> None:
-    (task_dir / "status.json").write_text(json.dumps(status, indent=2))
+    tmp = task_dir / "status.json.tmp"
+    tmp.write_text(json.dumps(status, indent=2, ensure_ascii=False))
+    tmp.replace(task_dir / "status.json")
 
+
+def config() -> dict:
+    return {"profiles": list_profiles(), "policies": list_policies(),
+            "models": sorted(ALLOWED_MODELS), "default_profile": DEFAULT_PROFILE,
+            "max_upload_mb": MAX_UPLOAD_BYTES // 2**20}
+
+
+# --------------------------------------------------------------------------- HTTP
 
 class Handler(BaseHTTPRequestHandler):
-    def _json(self, code: int, body: dict) -> None:
-        data = json.dumps(body).encode()
+    def _json(self, code: int, body: dict | list) -> None:
+        data = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
-    def do_POST(self) -> None:  # POST /tasks {"prompt": ..., "model"?: ..., "repo"?: ...}
-        if self.path != "/tasks":
-            return self._json(404, {"error": "not found"})
+    def do_POST(self) -> None:
+        url = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", 0))
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-            prompt = body["prompt"]
-            model = body.get("model", DEFAULT_MODEL)
-            if model not in ALLOWED_MODELS:
-                raise ValueError(f"model must be one of {sorted(ALLOWED_MODELS)}")
-        except (KeyError, ValueError, json.JSONDecodeError) as exc:
+            if url.path == "/uploads":
+                # Body: tar / tar.gz archive, or raw file bytes with ?filename=name
+                filename = parse_qs(url.query).get("filename", [None])[0]
+                upload_id = save_upload(LimitedReader(self.rfile, length), length, filename)
+                return self._json(201, {"upload_id": upload_id})
+            if url.path == "/tasks":
+                body = json.loads(self.rfile.read(length) or b"{}")
+                opts = resolve_options(body.get("profile"), body.get("policy"),
+                                       body.get("model"), body.get("thinking"))
+                task_id = new_task(body.get("prompt", ""), opts, body.get("repo"), body.get("upload_id"))
+                threading.Thread(target=run_task, args=(task_id, body["prompt"], opts, body.get("repo")),
+                                 daemon=True).start()
+                return self._json(202, {"id": task_id, **opts})
+        except (TaskError, json.JSONDecodeError) as exc:
             return self._json(400, {"error": str(exc)})
-        task_id = uuid.uuid4().hex[:12]
-        threading.Thread(target=run_task, args=(task_id, prompt, model, body.get("repo")), daemon=True).start()
-        self._json(202, {"id": task_id})
-
-    def do_GET(self) -> None:  # GET /tasks/<id>, GET /health
-        if self.path == "/health":
-            return self._json(200, {"ok": True})
-        parts = self.path.strip("/").split("/")
-        if len(parts) == 2 and parts[0] == "tasks" and parts[1].isalnum():
-            f = DATA_DIR / "tasks" / parts[1] / "status.json"
-            if f.exists():
-                return self._json(200, json.loads(f.read_text()))
         self._json(404, {"error": "not found"})
 
+    def do_GET(self) -> None:
+        parts = urlparse(self.path).path.strip("/").split("/")
+        if parts == ["health"]:
+            return self._json(200, {"ok": True})
+        if parts == ["config"]:
+            return self._json(200, config())
+        if len(parts) >= 2 and parts[0] == "tasks" and ID_RE.match(parts[1]):
+            task_dir = DATA_DIR / "tasks" / parts[1]
+            if len(parts) == 2 and (task_dir / "status.json").exists():
+                return self._json(200, json.loads((task_dir / "status.json").read_text()))
+            if parts[2:] == ["output.tar.gz"] and (task_dir / "output").is_dir():
+                return self._send_tar(task_dir / "output", f"{parts[1]}-output.tar.gz")
+            if parts[2:] == ["events"] and (task_dir / "events.jsonl").exists():
+                return self._send_file(task_dir / "events.jsonl", "application/x-ndjson")
+        self._json(404, {"error": "not found"})
+
+    def _send_file(self, path: Path, ctype: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(path.stat().st_size))
+        self.end_headers()
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile)
+
+    def _send_tar(self, src: Path, filename: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "application/gzip")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()  # streamed; connection closes at the end
+        self.close_connection = True
+        with tarfile.open(fileobj=self.wfile, mode="w|gz") as tar:
+            tar.add(src, arcname=".")
+
+
+# --------------------------------------------------------------------------- CLI
 
 def main() -> None:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve")
     sub.add_parser("setup")
+    sub.add_parser("config")
     r = sub.add_parser("run")
     r.add_argument("prompt")
-    r.add_argument("--model", default=DEFAULT_MODEL)
+    r.add_argument("--profile")
+    r.add_argument("--policy")
+    r.add_argument("--model")
+    r.add_argument("--thinking")
     r.add_argument("--repo")
+    r.add_argument("--input-tar", help="tar stream of input files ('-' = stdin)")
     a = p.parse_args()
     ensure_gateway()  # CLI registration is cheap and idempotent; not persisted
 
     if a.cmd == "setup":
         setup()
+    elif a.cmd == "config":
+        print(json.dumps(config(), indent=2, ensure_ascii=False))
     elif a.cmd == "run":
-        st = run_task(uuid.uuid4().hex[:12], a.prompt, a.model, a.repo)
-        print(json.dumps(st, indent=2))
+        try:
+            opts = resolve_options(a.profile, a.policy, a.model, a.thinking)
+            upload_id = None
+            if a.input_tar:
+                src = sys.stdin.buffer if a.input_tar == "-" else open(a.input_tar, "rb")
+                upload_id = save_upload(src, 0, None)
+            task_id = new_task(a.prompt, opts, a.repo, upload_id)
+        except TaskError as exc:
+            sys.exit(f"error: {exc}")
+        print(f"task {task_id}: profile={opts['profile']} policy={opts['policy']} "
+              f"model={opts['model']}", file=sys.stderr)
+        st = run_task(task_id, a.prompt, opts, a.repo)
+        print(json.dumps(st, indent=2, ensure_ascii=False))
         sys.exit(0 if st["status"] == "done" else 1)
     else:
         print("orchestrator listening on :3000", file=sys.stderr)

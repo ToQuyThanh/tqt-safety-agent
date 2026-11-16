@@ -1,10 +1,56 @@
 #!/usr/bin/env bash
-# Thin wrapper: ./agent run "<prompt>" [--model gemini-4-argon] [--repo URL]
-#               ./agent status <task-id>
+# CLI wrapper around the orchestrator container.
+#
+#   ./agent run "<prompt>" [options]       run a task and wait for it
+#       --workspace DIR     contents of DIR become the workspace (/sandbox/work)
+#       --input PATH        copy a file or dir into the workspace (repeatable)
+#       --profile NAME      harness profile (harness/<NAME>), default: default
+#       --policy NAME       sandbox policy (policies/<NAME>.yaml), default: from profile
+#       --model ID          gemini-4-hydrogen | gemini-4-argon | gemini-4-carbon
+#       --thinking LEVEL    off | minimal | low | medium | high
+#       --repo URL          https git repo cloned into workspace/repo
+#   ./agent status <task-id>               print status.json
+#   ./agent config                         list profiles, policies, models
+#   ./agent logs <task-id>                 pi event stream (JSONL)
+#   ./agent shell                          shell in the orchestrator container
+#
+# Results: ./results/tasks/<task-id>/output/
 set -euo pipefail
 cd "$(dirname "$0")"
-case "${1:-}" in
-  status) docker compose exec -T orchestrator cat "/data/tasks/$2/status.json" ;;
+
+die() { echo "agent: $*" >&2; exit 2; }
+exec_orch() { docker compose exec -T orchestrator python /app/orchestrator.py "$@"; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  status) [ -n "${1:-}" ] || die "usage: ./agent status <task-id>"
+          cat "results/tasks/$1/status.json" ;;
+  logs)   [ -n "${1:-}" ] || die "usage: ./agent logs <task-id>"
+          cat "results/tasks/$1/events.jsonl" ;;
+  config) exec_orch config ;;
   shell)  docker compose exec orchestrator bash ;;
-  *)      docker compose exec -T orchestrator python /app/orchestrator.py "$@" ;;
+  run)
+    workspace=""; inputs=(); pass=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --workspace) [ -d "${2:-}" ] || die "--workspace needs an existing directory"
+                     workspace=$2; shift 2 ;;
+        --input)     [ -e "${2:-}" ] || die "--input: '${2:-}' does not exist"
+                     inputs+=("$2"); shift 2 ;;
+        *)           pass+=("$1"); shift ;;
+      esac
+    done
+    if [ -z "$workspace" ] && [ ${#inputs[@]} -eq 0 ]; then
+      exec_orch run "${pass[@]}" </dev/null; exit
+    fi
+    # Build one tar stream: workspace contents at the root, each --input under its basename.
+    # .git, node_modules, .venv and __pycache__ are skipped to keep uploads small.
+    tar_args=(--exclude=.git --exclude=node_modules --exclude=.venv --exclude=__pycache__)
+    [ -n "$workspace" ] && tar_args+=(-C "$(cd "$workspace" && pwd)" .)
+    for p in "${inputs[@]}"; do
+      abs=$(cd "$(dirname "$p")" && pwd)/$(basename "$p")
+      tar_args+=(-C "$(dirname "$abs")" "$(basename "$abs")")
+    done
+    tar -cf - "${tar_args[@]}" | exec_orch run "${pass[@]}" --input-tar - ;;
+  *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
 esac

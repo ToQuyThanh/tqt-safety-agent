@@ -1,0 +1,4 @@
+{
+  "description": "General coding agent: edit code, run it, verify it.",
+  "policy": "offline"
+}

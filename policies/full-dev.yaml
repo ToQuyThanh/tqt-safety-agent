@@ -1,0 +1,77 @@
+# Policy: full-dev
+# LLM + npm + PyPI + GitHub clone. Broadest coding policy; use only when needed.
+#
+# Filesystem: writable only /sandbox (workspace, pi state) and /tmp.
+# Network rules can be changed live: openshell policy set <sandbox> --policy <file> --wait
+version: 1
+
+landlock:
+  compatibility: best_effort
+
+process:
+  run_as_user: "1500"
+  run_as_group: "1500"
+
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /lib, /etc, /bin, /opt]
+  read_write: [/sandbox, /tmp]
+
+network_policies:
+  # LLM: Gemini API. Key injected by the gateway provider (x-goog-api-key).
+  gemini_api:
+    endpoints:
+      - host: generativelanguage.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/local/bin/node
+
+  # npm / npx package downloads (GET only).
+  npm_registry:
+    endpoints:
+      - host: registry.npmjs.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/node
+
+  # pip install from PyPI (GET only). Use a venv: python3 -m venv .venv
+  pypi:
+    endpoints:
+      - host: pypi.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: files.pythonhosted.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/bin/python3.11
+      - path: /usr/bin/python3
+
+  # git clone/fetch from public GitHub repos. Smart HTTP needs POST, so
+  # read-write; pushing still fails because the sandbox has no GitHub credentials.
+  github_git:
+    endpoints:
+      - host: github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: codeload.github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/lib/git-core/git-remote-http
+      - path: /usr/lib/git-core/git-remote-https
+      - path: /usr/bin/git
