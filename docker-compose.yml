@@ -33,6 +33,9 @@ services:
     depends_on:
       gateway-pki:
         condition: service_completed_successfully
+    # uid 1000 = image default; bootstrap.sh sets GATEWAY_UID=0 when the Docker
+    # socket is not group-writable (some Docker Desktop builds).
+    user: "${GATEWAY_UID:-1000}"
     group_add:
       - "${DOCKER_GID:-docker}"
     ports:

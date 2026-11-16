@@ -67,7 +67,7 @@ tqt-safety-agent/
 
 ## Cài trên máy mới
 
-Yêu cầu: Linux, Docker Engine >= 28 + compose plugin, kernel >= 5.13, user thuộc group `docker`.
+Yêu cầu: **Docker Engine >= 28** trên Linux (user thuộc group `docker`), hoặc **Docker Desktop** (macOS, Windows, Linux) bản dùng engine >= 28. Kernel của engine phải >= 5.13 (bootstrap tự in ra để bạn kiểm tra).
 
 ```bash
 git clone <repo> tqt-safety-agent && cd tqt-safety-agent
@@ -77,6 +77,14 @@ cp .env.example .env        # điền GEMINI_API_KEY
 
 Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.env` rồi chạy lại `./bootstrap.sh`.
 Đổi key: sửa `.env` rồi chạy lại `./bootstrap.sh` (provider được cập nhật).
+
+### Docker Desktop
+
+- **macOS:** chạy `./bootstrap.sh` và `./agent` ngay trong Terminal. Các script tương thích với bash 3.2 và các lệnh BSD có sẵn trên macOS.
+- **Windows:** chạy trong shell **WSL2** (ví dụ Ubuntu). Bật *Settings → Resources → WSL integration* cho distro đó và clone repo vào filesystem của WSL (`~/...`), không clone vào `C:\`.
+- `DOCKER_GID` và `GATEWAY_UID` do bootstrap **tự xác định**: nó đọc quyền của `docker.sock` từ bên trong một container, vì trên Docker Desktop socket nằm trong VM chứ không phải trên host. Nếu socket không cho group ghi, gateway sẽ chạy bằng root trong container của nó.
+- Phải bật chia sẻ thư mục repo (*Settings → Resources → File sharing*, mặc định đã chia sẻ `/Users`), vì `./results` là bind mount.
+- Sandbox supervisor gọi về gateway qua `127.0.0.1:${GATEWAY_PORT}` trong network namespace của VM. Nếu sandbox kẹt ở `Provisioning` hoặc báo lỗi kết nối gateway, xem log bằng `docker compose logs gateway` và báo lại để chỉnh `grpc_endpoint` trong `gateway/gateway.toml.tmpl`.
 
 ## Sử dụng
 

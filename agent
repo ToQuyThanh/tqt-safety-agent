@@ -17,6 +17,7 @@
 # Results: ./results/tasks/<task-id>/output/
 set -euo pipefail
 cd "$(dirname "$0")"
+export COPYFILE_DISABLE=1  # macOS tar: no ._AppleDouble files in uploads
 
 die() { echo "agent: $*" >&2; exit 2; }
 exec_orch() { docker compose exec -T orchestrator python /app/orchestrator.py "$@"; }
@@ -41,16 +42,16 @@ case "$cmd" in
       esac
     done
     if [ -z "$workspace" ] && [ ${#inputs[@]} -eq 0 ]; then
-      exec_orch run "${pass[@]}" </dev/null; exit
+      exec_orch run ${pass[@]+"${pass[@]}"} </dev/null; exit
     fi
     # Build one tar stream: workspace contents at the root, each --input under its basename.
     # .git, node_modules, .venv and __pycache__ are skipped to keep uploads small.
     tar_args=(--exclude=.git --exclude=node_modules --exclude=.venv --exclude=__pycache__)
     [ -n "$workspace" ] && tar_args+=(-C "$(cd "$workspace" && pwd)" .)
-    for p in "${inputs[@]}"; do
+    for p in ${inputs[@]+"${inputs[@]}"}; do
       abs=$(cd "$(dirname "$p")" && pwd)/$(basename "$p")
       tar_args+=(-C "$(dirname "$abs")" "$(basename "$abs")")
     done
-    tar -cf - "${tar_args[@]}" | exec_orch run "${pass[@]}" --input-tar - ;;
+    tar -cf - "${tar_args[@]}" | exec_orch run ${pass[@]+"${pass[@]}"} --input-tar - ;;
   *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
 esac

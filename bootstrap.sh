@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-time (idempotent) setup on a fresh Linux host with Docker Engine >= 28.
+# One-time (idempotent) setup. Works on Linux (Docker Engine >= 28) and on
+# Docker Desktop (macOS, Windows via a WSL2 shell, Linux). Portable bash 3.2+.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -10,16 +11,28 @@ say() { printf '\n==> %s\n' "$*"; }
 set -a; . ./.env; set +a
 [ -n "${GEMINI_API_KEY:-}" ] || { echo "GEMINI_API_KEY is empty in .env"; exit 1; }
 
-set_env() {  # set_env KEY VALUE -> upsert into .env
-  if grep -q "^$1=" .env; then sed -i "s#^$1=.*#$1=$2#" .env; else echo "$1=$2" >> .env; fi
+set_env() {  # set_env KEY VALUE -> upsert into .env (no sed -i: GNU/BSD differ)
+  awk -v k="$1" -v v="$2" 'BEGIN{done=0} $0 ~ "^"k"=" {print k"="v; done=1; next} {print}
+       END{if(!done) print k"="v}' .env > .env.tmp && mv .env.tmp .env
 }
 
 say "Host checks"
-docker version --format 'Docker {{.Server.Version}}'
-kernel=$(uname -r); echo "Kernel $kernel (Landlock needs >= 5.13)"
+docker version --format 'Docker {{.Server.Version}} ({{.Server.Os}}/{{.Server.Arch}})'
+# The kernel that matters is the Docker engine's (the VM on Docker Desktop), not the host's.
+echo "Engine kernel: $(docker info --format '{{.KernelVersion}}') (Landlock needs >= 5.13)"
+docker info --format '{{.OperatingSystem}}' | grep -qi 'docker desktop' && echo "Docker Desktop detected"
 
 say "Writing host-specific values to .env"
-set_env DOCKER_GID "$(stat -c '%g' /var/run/docker.sock)"
+# Read the socket's owner/mode as containers see it. On Docker Desktop this differs
+# from the host file (the socket lives in the VM), so never stat it on the host.
+read -r sock_gid sock_mode < <(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+  busybox:1.37 stat -c '%g %a' /var/run/docker.sock)
+echo "docker.sock inside containers: gid=$sock_gid mode=$sock_mode"
+set_env DOCKER_GID "$sock_gid"
+# Gateway runs as uid 1000 + DOCKER_GID. If that group cannot write the socket
+# (some Docker Desktop builds: root-only socket), run the gateway as root inside
+# its container instead. It already controls Docker, so this adds no privilege.
+if [ $(( ${sock_mode: -2:1} & 2 )) -ne 0 ]; then set_env GATEWAY_UID 1000; else set_env GATEWAY_UID 0; fi
 set_env HOST_UID "$(id -u)"
 set_env HOST_GID "$(id -g)"
 mkdir -p results
