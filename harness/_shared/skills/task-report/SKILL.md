@@ -22,4 +22,9 @@ One or two sentences: done / partially done / not done, and why.
   "None" if empty.
 ```
 
+Before the report, save what a reviewer needs to re-check your claims in
+`/sandbox/artifacts/` (not the workspace): the plan you followed (`notes/plan.md`)
+and the full output of each verification command (`logs/<name>.txt`). A later
+`./agent review <task-id>` reads them and re-runs the checks.
+
 Write the report in the language the user wrote the task in.

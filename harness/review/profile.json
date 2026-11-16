@@ -1,0 +1,5 @@
+{
+  "description": "Re-validate a finished task: check its claims against the actual changes, re-run its checks, write REVIEW.md with a verdict.",
+  "policy": "offline",
+  "thinking": "high"
+}

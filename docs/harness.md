@@ -6,21 +6,27 @@ Thư mục `harness/` chứa toàn bộ cấu hình của pi chạy trong sandbo
 harness/
 ├── _shared/                  # áp dụng cho MỌI profile (đẩy vào trước)
 │   ├── settings.json         # model/thinking mặc định, retry 429, compaction, project trust
-│   ├── models.json           # khai báo gemini-4-hydrogen / carbon cho provider google
+│   ├── models.json           # gemini-4-* cho provider google-vertex (mặc định) và google (AI Studio)
 │   ├── AGENTS.md             # context chung: môi trường sandbox, luật an toàn
 │   ├── extensions/guard.ts   # chặn lệnh nguy hiểm, chặn ghi ngoài workspace, che secret
+│   ├── extensions/subagent/  # tool `subagent` (single/parallel/chain), xem docs/subagents.md
+│   ├── agents/               # scout (DeepSeek), planner, reviewer, worker
 │   ├── skills/
 │   │   ├── run-tests/        # phát hiện và chạy test/lint
 │   │   └── task-report/      # format báo cáo cuối task
-│   └── prompts/fix-tests.md  # prompt template: /fix-tests [tên test]
+│   └── prompts/              # /fix-tests, /implement, /scout-and-plan, /implement-and-review
 ├── default/                  # profile mặc định
 │   ├── profile.json          # policy mặc định của profile (KHÔNG đẩy vào sandbox)
 │   └── APPEND_SYSTEM.md      # vai trò của agent
-└── security-review/
-    ├── profile.json          # policy offline, thinking high
-    ├── APPEND_SYSTEM.md      # vai trò reviewer, chỉ ghi SECURITY_REPORT.md
-    └── skills/secure-code-review/SKILL.md
+├── security-review/
+│   ├── profile.json          # policy offline, thinking high
+│   ├── APPEND_SYSTEM.md      # vai trò reviewer, chỉ ghi SECURITY_REPORT.md
+│   └── skills/secure-code-review/SKILL.md
+└── review/                   # dùng bởi `./agent review <id>`: kiểm tra lại task, ghi REVIEW.md + verdict
 ```
+
+Trước khi đẩy vào sandbox, orchestrator gộp `_shared/` với profile thành một bản trong thư mục tạm, rồi sửa:
+`baseUrl` của Vertex (khi có `GOOGLE_CLOUD_PROJECT`), và bỏ dòng `model:` của agent nào dùng provider chưa có key.
 
 **Overlay:** `_shared/` được đẩy vào trước, sau đó đến `<profile>/`. File trùng tên thì file của profile **thay thế** file trong `_shared/`; các file còn lại được gộp chung.
 Ví dụ: muốn một profile có `settings.json` riêng thì phải sao chép đủ nội dung của `_shared/settings.json` sang rồi sửa.
@@ -84,7 +90,7 @@ description: Build a markdown report with charts from CSV/Excel data. Use when a
 Đây là lớp chặn **phụ**. Ranh giới bảo mật thật là OpenShell (Landlock, seccomp, network policy). Extension này dùng để fail sớm, trả lý do rõ ràng cho model và giữ secret khỏi transcript:
 
 - Chặn lệnh bash: `rm -rf /`, `~`, `/sandbox`; `printenv`/`env`; đọc `/proc/*/environ`; `nc`/`socat`/`telnet`; `curl … | sh`; `sudo`.
-- Chặn `write`/`edit` ra ngoài `/sandbox/work` và `/tmp`.
+- Chặn `write`/`edit` ra ngoài `/sandbox/work`, `/sandbox/artifacts` (working files để review) và `/tmp`.
 - Che (`[REDACTED]`) các chuỗi trông giống API key, token, placeholder của OpenShell trong output của tool.
 
 Thêm luật mới: sửa `BLOCKED_BASH` hoặc `SECRET_PATTERNS`. Một extension mới chỉ cần export default `function (pi) { pi.on("tool_call", ...) }`. Xem [docs extension của pi](https://pi.dev/docs/extensions).
@@ -93,7 +99,7 @@ Thêm luật mới: sửa `BLOCKED_BASH` hoặc `SECRET_PATTERNS`. Một extensi
 
 | Field | Hiện tại | Ghi chú |
 |---|---|---|
-| `modelThinkingLevels` | hydrogen=low, argon=medium, carbon=high | Mức thinking theo model |
+| `modelThinkingLevels` | hydrogen=low, argon=medium, carbon=high, deepseek-flash=low | Mức thinking theo model |
 | `retry.*` | 4 lần, backoff từ 3s tới 60s | Xử lý lỗi 429 của free tier AI Studio |
 | `compaction.*` | bật | Tóm tắt context khi gần đầy |
 | `defaultProjectTrust` | `never` | Không nạp `.pi/` từ code được upload |

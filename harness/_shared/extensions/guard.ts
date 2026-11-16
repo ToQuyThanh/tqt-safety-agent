@@ -5,7 +5,8 @@
 // No imports on purpose: the file must load without resolving pi's packages.
 
 const WORKSPACE = "/sandbox/work";
-const WRITABLE = [WORKSPACE, "/tmp"];
+// /sandbox/artifacts: working notes kept for review (pulled into results/tasks/<id>/artifacts).
+const WRITABLE = [WORKSPACE, "/sandbox/artifacts", "/tmp"];
 
 // Shell commands that are never useful for a task and usually mean the model
 // is trying to escape, persist or exfiltrate.
