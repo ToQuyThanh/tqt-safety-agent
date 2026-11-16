@@ -1,0 +1,26 @@
+# OpenShell provider profile for the DeepSeek API (OpenAI-compatible, api.deepseek.com).
+# Used by the `scout` subagent (file scanning) and by `--provider deepseek`.
+# As with the Gemini profiles, the real key stays in the gateway; sandboxes get a
+# placeholder in DEEPSEEK_API_KEY that the proxy swaps into the Authorization
+# header (`Bearer <key>`) on the way out.
+id: deepseek
+display_name: DeepSeek
+description: DeepSeek API (api.deepseek.com) with a DeepSeek platform key
+category: inference
+inference_capable: true
+credentials:
+  - name: api_key
+    description: DeepSeek API key
+    env_vars: [DEEPSEEK_API_KEY]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [api_key]
+endpoints:
+  - host: api.deepseek.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+binaries: [/usr/local/bin/node, /usr/bin/curl]

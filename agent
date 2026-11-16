@@ -6,20 +6,27 @@
 #       --workspace DIR     contents of DIR become the workspace (/sandbox/work);
 #                           the agent's changes are synced back into DIR at the end
 #       --no-sync           do not write changes back into --workspace
+#       --all-files         upload the whole --workspace; default for a git repo is
+#                           only files git does not ignore (tracked + untracked)
 #       --input PATH        copy a file or dir into the workspace (repeatable, never synced back)
 #       --profile NAME      harness profile (harness/<NAME>), default: default
 #       --policy NAME       sandbox policy (policies/<NAME>.yaml), default: from profile
-#       --provider NAME     vertex (default) | aistudio
+#       --provider NAME     vertex (default) | aistudio | deepseek
 #       --model ID          gemini-4-hydrogen | gemini-4-argon | gemini-4-carbon
+#                           (deepseek: deepseek-flash | deepseek-v4-pro)
 #       --thinking LEVEL    off | minimal | low | medium | high
 #       --repo URL          https git repo cloned into workspace/repo
+#   ./agent review <task-id> [options]     re-validate a finished task in a new sandbox
+#                                          (checks claims, re-runs tests, writes REVIEW.md)
+#   ./agent artifacts <task-id>            list working notes + subagent runs of a task
 #   ./agent sync <task-id> <dir>           apply a task's changes to <dir> (3-way, safe)
 #   ./agent status <task-id>               print status.json
 #   ./agent config                         list profiles, policies, providers, models
 #   ./agent logs <task-id>                 pi event stream (JSONL)
 #   ./agent shell                          shell in the orchestrator container
 #
-# Per task: results/tasks/<id>/input (before), work (after = /sandbox/work), changes.txt
+# Per task: results/tasks/<id>/input (before), work (after = /sandbox/work), changes.txt,
+#   changes.patch, artifacts/ (notes, subagents/), session/ (pi session JSONL)
 set -euo pipefail
 cd "$(dirname "$0")"
 export COPYFILE_DISABLE=1  # macOS tar: no ._AppleDouble files in uploads
@@ -72,10 +79,17 @@ case "$cmd" in
   status) [ -n "${1:-}" ] || die "usage: ./agent status <task-id>"; cat "results/tasks/$1/status.json" ;;
   logs)   [ -n "${1:-}" ] || die "usage: ./agent logs <task-id>"; cat "results/tasks/$1/events.jsonl" ;;
   sync)   [ -n "${2:-}" ] || die "usage: ./agent sync <task-id> <dir>"; sync_back "$1" "$2" ;;
+  review) [ -n "${1:-}" ] || die "usage: ./agent review <task-id> [--policy P] [--model M] ..."
+          id=$(new_id); rc=0; orch review "$@" --task-id "$id" </dev/null || rc=$?
+          [ -f "results/tasks/$id/artifacts/REVIEW.md" ] && echo "report: results/tasks/$id/artifacts/REVIEW.md" >&2
+          exit $rc ;;
+  artifacts)
+          [ -d "results/tasks/${1:-}/artifacts" ] || die "usage: ./agent artifacts <task-id> (no artifacts for '${1:-}')"
+          (cd "results/tasks/$1/artifacts" && find . -type f ! -name '*.json' | sort | sed 's|^\./||') ;;
   config) orch config ;;
   shell)  docker compose exec orchestrator bash ;;
   run|chat)
-    workspace=""; sync=1; inputs=(); input_names=(); pass=()
+    workspace=""; sync=1; all_files=0; inputs=(); input_names=(); pass=()
     while [ $# -gt 0 ]; do
       case "$1" in
         --workspace) [ -d "${2:-}" ] || die "--workspace needs an existing directory"
@@ -83,6 +97,7 @@ case "$cmd" in
         --input)     [ -e "${2:-}" ] || die "--input: '${2:-}' does not exist"
                      inputs+=("$2"); input_names+=("$(basename "$2")"); shift 2 ;;
         --no-sync)   sync=0; shift ;;
+        --all-files) all_files=1; shift ;;
         *)           pass+=("$1"); shift ;;
       esac
     done
@@ -95,8 +110,25 @@ case "$cmd" in
     else
       # One tar: workspace contents at the root, each --input under its basename.
       # .git, node_modules, .venv and __pycache__ are skipped to keep uploads small.
+      # In a git work tree only non-ignored files go (build output, caches stay home).
       tar_args=(--exclude=.git --exclude=node_modules --exclude=.venv --exclude=__pycache__)
-      [ -n "$workspace" ] && tar_args+=(-C "$workspace" .)
+      mkdir -p results/.incoming
+      list="results/.incoming/$id.list"; trap 'rm -f "$list" "results/.incoming/$id.tar"' EXIT
+      n_listed=0
+      if [ -n "$workspace" ] && [ $all_files -eq 0 ] \
+         && [ "$(git -C "$workspace" rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
+        # -co: tracked + untracked, minus ignored (paths relative to $workspace);
+        # skip tracked files already deleted on disk.
+        git -C "$workspace" ls-files -co --exclude-standard -z \
+          | (cd "$workspace" && while IFS= read -r -d '' f; do { [ -e "$f" ] || [ -L "$f" ]; } && printf '%s\0' "$f"; done) > "$list"
+        n_listed=$(tr -cd '\0' < "$list" | wc -c | tr -d ' ')
+      fi
+      if [ "$n_listed" -gt 0 ]; then
+        echo "workspace is in a git repo: uploading $n_listed non-ignored files (--all-files for everything)" >&2
+        tar_args+=(-C "$workspace" --null -T "$PWD/$list")
+      elif [ -n "$workspace" ]; then
+        tar_args+=(-C "$workspace" .)
+      fi
       for p in ${inputs[@]+"${inputs[@]}"}; do
         abs=$(cd "$(dirname "$p")" && pwd)/$(basename "$p")
         tar_args+=(-C "$(dirname "$abs")" "$(basename "$abs")")
@@ -104,8 +136,6 @@ case "$cmd" in
       if [ "$cmd" = run ]; then
         tar -cf - "${tar_args[@]}" | orch run "${pass[@]}" --input-tar - || rc=$?
       else  # chat owns stdin (the terminal): hand the inputs over as a file under results/ (= /data)
-        mkdir -p results/.incoming
-        trap 'rm -f "results/.incoming/$id.tar"' EXIT
         tar -cf "results/.incoming/$id.tar" "${tar_args[@]}"
         orch_tty chat "${pass[@]}" --input-tar "/data/.incoming/$id.tar" || rc=$?
       fi
@@ -115,5 +145,5 @@ case "$cmd" in
       sync_back "$id" "$workspace" ${input_names[@]+"${input_names[@]}"}
     fi
     exit $rc ;;
-  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
+  *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; [ -z "$cmd" ] || exit 2 ;;
 esac

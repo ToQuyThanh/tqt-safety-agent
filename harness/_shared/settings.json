@@ -7,9 +7,11 @@
     "google/gemini-4-carbon": "high",
     "google-vertex/gemini-4-hydrogen": "low",
     "google-vertex/gemini-4-argon": "medium",
-    "google-vertex/gemini-4-carbon": "high"
+    "google-vertex/gemini-4-carbon": "high",
+    "deepseek/deepseek-flash": "low",
+    "deepseek/deepseek-v4-pro": "high"
   },
-  "enabledModels": ["google-vertex/gemini-4-*", "google/gemini-4-*"],
+  "enabledModels": ["google-vertex/gemini-4-*", "google/gemini-4-*", "deepseek/deepseek-*"],
 
   "defaultProjectTrust": "never",
 

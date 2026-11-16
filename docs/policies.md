@@ -16,7 +16,7 @@ Policy là file YAML của OpenShell, quyết định sandbox **được đọc/
 Mọi policy đều có chung các điểm sau:
 - **Filesystem:** chỉ ghi được `/sandbox` (workspace và state của pi) và `/tmp`. `/usr`, `/lib`, `/etc`, `/bin`, `/opt` là read-only.
 - **Process:** chạy bằng uid/gid 1500, không phải root.
-- **LLM:** `aiplatform.googleapis.com:443` (Vertex, mặc định) và `generativelanguage.googleapis.com:443` (AI Studio), chỉ binary `node` (tức pi) được gọi. Key do gateway gắn vào; sandbox chỉ thấy placeholder.
+- **LLM:** `aiplatform.googleapis.com:443` (Vertex, mặc định), `generativelanguage.googleapis.com:443` (AI Studio) và `api.deepseek.com:443` (DeepSeek: subagent `scout`, `--provider deepseek`), chỉ binary `node` (tức pi) được gọi. Key do gateway gắn vào; sandbox chỉ thấy placeholder.
 
 Chọn policy theo thứ tự ưu tiên: tham số của request, rồi `policy` trong `harness/<profile>/profile.json`, rồi `offline`.
 

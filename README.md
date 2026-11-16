@@ -25,17 +25,17 @@ docker compose (máy Linux có Docker Engine >= 28)
             ├── pi --mode json (uid 1500, chỉ ghi được /sandbox và /tmp)
             ├── key trong sandbox chỉ là placeholder "openshell:..."
             │   proxy thay bằng key thật ở header x-goog-api-key khi ra ngoài
-            └── mọi egress khác bị chặn (chỉ aiplatform / generativelanguage.googleapis.com, từ node)
+            └── mọi egress khác bị chặn (chỉ aiplatform / generativelanguage.googleapis.com và api.deepseek.com, từ node)
 ```
 
 ### Luồng 1 task
 
 1. Chọn `profile` (harness), `policy`, `provider` và `model`. Thứ tự ưu tiên: tham số của request, rồi `profile.json`, rồi `.env`.
 2. Stage đầu vào vào `results/tasks/<id>/input/`: file upload, `--workspace`, `--input`, hoặc `--repo` (orchestrator tự clone).
-3. `openshell sandbox create --from tqt-sandbox:0.2.0 --policy policies/<policy>.yaml --provider <vertex|gemini> --detach` (chỉ gắn provider của task).
-4. Đẩy `harness/_shared` + `harness/<profile>` vào `/sandbox/.pi/agent`, và workspace vào `/sandbox/work` (stream `tar` qua `sandbox exec`).
-5. `pi --mode json --no-session --model <model> "<prompt>"`, event lưu vào `events.jsonl`.
-6. Mirror `/sandbox/work` về `results/tasks/<id>/work/`, ghi `changes.txt`, rồi xoá sandbox. Wrapper đồng bộ thay đổi ngược về `--workspace` (merge 3 chiều).
+3. `openshell sandbox create --from tqt-sandbox:0.2.0 --policy policies/<policy>.yaml --provider <của task> [--provider <provider khác có key>] --detach`. Provider phụ dành cho subagent, ví dụ scout dùng DeepSeek.
+4. Đẩy harness đã gộp (`_shared` + `<profile>`) vào `/sandbox/.pi/agent`, và workspace vào `/sandbox/work` (`tar | gzip` chia khúc 3 MiB qua `sandbox exec`, nên không bị giới hạn 4 MiB).
+5. `pi --mode json --session-dir … --model <model> "<prompt>"`. Event lưu vào `events.jsonl`; agent có thể giao việc cho subagent (xem [docs/subagents.md](docs/subagents.md)).
+6. Mirror `/sandbox/work` về `work/`, `/sandbox/artifacts` về `artifacts/`, session về `session/`, ghi `changes.txt` + `changes.patch`, rồi xoá sandbox. Wrapper đồng bộ thay đổi ngược về `--workspace` (merge 3 chiều). `./agent review <id>` kiểm tra lại kết quả trong một sandbox mới.
 
 ## Chọn model
 
@@ -54,6 +54,7 @@ Chỉ nâng model khi có bằng chứng (task fail, check đỏ).
 |---|---|---|---|
 | `vertex` | `GOOGLE_CLOUD_API_KEY` | `aiplatform.googleapis.com` | **Mặc định** (`DEFAULT_PROVIDER=vertex`). Vertex AI API key (express mode), không cần project/ADC |
 | `aistudio` | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` | Google AI Studio |
+| `deepseek` | `DEEPSEEK_API_KEY` | `api.deepseek.com` | Tuỳ chọn. Subagent `scout` (quét file) mặc định dùng `deepseek/deepseek-flash`; làm model chính với `--provider deepseek` (`deepseek-flash` / `deepseek-v4-pro`) |
 
 Điền ít nhất một key. `./bootstrap.sh` đăng ký provider nào có key và kiểm tra 3 model ID trên từng provider.
 Với Vertex, nên đặt thêm `GOOGLE_CLOUD_PROJECT` (project id hoặc project number của key). Khi có biến này, request đi tới
@@ -79,9 +80,9 @@ tqt-safety-agent/
 ├── orchestrator/                # HTTP API + CLI (Python stdlib)
 ├── sandbox-image/               # node 22 + pi + git/python3/pip/ripgrep/jq/make
 ├── policies/                    # 6 template: offline, node, python, git-readonly, full-dev, web-research
-├── harness/                     # cấu hình pi: _shared/ + profile (default, security-review)
-├── providers/                   # vertex-express.yaml (mặc định), gemini-aistudio.yaml
-├── docs/                        # files.md, policies.md, harness.md
+├── harness/                     # cấu hình pi: _shared/ (+ subagent, agents/) + profile (default, security-review, review)
+├── providers/                   # vertex-express.yaml (mặc định), gemini-aistudio.yaml, deepseek.yaml
+├── docs/                        # files.md, policies.md, harness.md, subagents.md
 └── results/                     # uploads + output task (gitignored)
 ```
 

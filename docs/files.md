@@ -31,7 +31,23 @@ Mỗi task có một workspace riêng là `/sandbox/work` bên trong sandbox. M�
 ```
 
 - Khi đóng gói, wrapper **bỏ qua** `.git`, `node_modules`, `.venv` và `__pycache__`.
-- Giới hạn dung lượng mặc định là 200 MB, đổi bằng `MAX_UPLOAD_MB` trong `.env`.
+- Nếu `--workspace` nằm trong một git repo, wrapper chỉ gửi các file git không ignore (tracked và untracked,
+  theo `git ls-files -co --exclude-standard`). Thư mục build hay cache trong `.gitignore` không được gửi
+  và cũng không bị sync đè. Muốn gửi toàn bộ: `--all-files`.
+- Giới hạn dung lượng mặc định là 4096 MB (`MAX_UPLOAD_MB` trong `.env`). Đây chỉ là giới hạn để bảo vệ ổ đĩa.
+
+### Codebase lớn
+
+`openshell sandbox exec` (0.1.8) từ chối stdin lớn hơn 4 MiB. `sandbox upload` thì cần `ssh` và một user
+trong `/etc/passwd` cho uid của orchestrator. Vì vậy orchestrator nén workspace (`tar | gzip -1`),
+chia thành từng khúc 3 MiB, nối lại trong sandbox rồi mới giải nén. Kích thước workspace không còn bị giới hạn,
+đã test với khoảng 44 MB (38 MiB sau nén, 13 khúc). Chiều kéo về (stdout) không bị giới hạn.
+
+- `input/`, `work/` và các upload dùng hard link nên không tốn thêm dung lượng đĩa.
+- Bước so sánh bỏ qua việc tính hash cho file giữ nguyên kích thước và mtime (tar giữ mtime khi đẩy vào và kéo về).
+- `chat` tự giãn chu kỳ mirror: thời gian kéo workspace về chiếm tối đa khoảng 1/4 thời gian.
+- Với codebase lớn, nên để agent giao việc quét file cho các subagent `scout` chạy song song,
+  xem [subagents.md](subagents.md).
 - File tar được giải nén bằng `tarfile` với `filter="data"`. Các entry có đường dẫn tuyệt đối, `..`, link trỏ ra ngoài hoặc device file đều bị từ chối.
 
 Kết quả nằm ở:
@@ -44,10 +60,14 @@ results/tasks/<id>/
 ├── input/          workspace TRƯỚC khi agent chạy (base để so sánh / merge)
 ├── work/           workspace SAU khi chạy = bản mirror của /sandbox/work  ← kết quả
 ├── changes.txt     danh sách thay đổi: A (thêm) / M (sửa) / D (xoá) <TAB> đường dẫn
-└── session/        (chỉ với chat) session JSONL của pi
+├── changes.patch   unified diff của các thay đổi (để review)
+├── prompt.txt      prompt đầy đủ
+├── artifacts/      working files: notes/, logs/, subagents/ (KHÔNG sync về --workspace)
+└── session/        session JSONL của pi
 ```
 
-Xem agent đã đổi gì: `cat results/tasks/<id>/changes.txt` hoặc `diff -ru results/tasks/<id>/input results/tasks/<id>/work`
+Xem agent đã đổi gì: `cat results/tasks/<id>/changes.patch`. Kiểm tra lại kết quả bằng
+`./agent review <id>`, xem [subagents.md](subagents.md#working-files-và-review-lại).
 
 ### Đồng bộ ngược về `--workspace`
 

@@ -155,6 +155,20 @@ if ($envMap['GEMINI_API_KEY']) {
         else { Write-Host "  MISS $m (not listed for this key)" -ForegroundColor Yellow }
     }
 }
+if ($envMap['DEEPSEEK_API_KEY']) {
+    Say 'Verifying DeepSeek key (scout subagent, --provider deepseek)'
+    try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri 'https://api.deepseek.com/models' `
+            -Headers @{ 'Authorization' = "Bearer $($envMap['DEEPSEEK_API_KEY'])" } | Out-Null
+        Write-Host '  OK   api.deepseek.com (scout subagent uses deepseek/deepseek-flash)' -ForegroundColor Green
+    } catch {
+        $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 'n/a' }
+        if ($code -eq 401 -or $code -eq 403) { Fail "DeepSeek returned HTTP $code - check DEEPSEEK_API_KEY in .env" }
+        Write-Host "  WARN DeepSeek returned HTTP $code" -ForegroundColor Yellow
+    }
+} else {
+    Write-Host '  (no DEEPSEEK_API_KEY: the scout subagent falls back to the task model)'
+}
 
 Say 'Done. Try:'
 Write-Host '  .\agent.bat run "Create hello.py that prints hi, then run it"'

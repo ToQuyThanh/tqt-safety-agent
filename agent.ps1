@@ -5,20 +5,26 @@
 #       --workspace DIR     contents of DIR become the workspace (/sandbox/work);
 #                           the agent's changes are synced back into DIR at the end
 #       --no-sync           do not write changes back into --workspace
+#       --all-files         upload the whole --workspace; default for a git repo is
+#                           only files git does not ignore (tracked + untracked)
 #       --input PATH        copy a file or dir into the workspace (repeatable, never synced back)
 #       --profile NAME      harness profile (harness\<NAME>), default: default
 #       --policy NAME       sandbox policy (policies\<NAME>.yaml), default: from profile
-#       --provider NAME     vertex (default) | aistudio
+#       --provider NAME     vertex (default) | aistudio | deepseek
 #       --model ID          gemini-4-hydrogen | gemini-4-argon | gemini-4-carbon
+#                           (deepseek: deepseek-flash | deepseek-v4-pro)
 #       --thinking LEVEL    off | minimal | low | medium | high
 #       --repo URL          https git repo cloned into workspace/repo
+#   .\agent.bat review <task-id> [options]   re-validate a finished task in a new sandbox
+#   .\agent.bat artifacts <task-id>          list working notes + subagent runs of a task
 #   .\agent.bat sync <task-id> <dir>         apply a task's changes to <dir> (3-way, safe)
 #   .\agent.bat status <task-id>             print status.json
 #   .\agent.bat config                       list profiles, policies, providers, models
 #   .\agent.bat logs <task-id>               pi event stream (JSONL)
 #   .\agent.bat shell                        shell in the orchestrator container
 #
-# Per task: results\tasks\<id>\input (before), work (after = /sandbox/work), changes.txt
+# Per task: results\tasks\<id>\input (before), work (after = /sandbox/work), changes.txt,
+#   changes.patch, artifacts\ (notes, subagents\), session\ (pi session JSONL)
 # Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less files as ANSI.
 
 $ErrorActionPreference = 'Stop'
@@ -28,8 +34,10 @@ function Fail([string]$msg) { [Console]::Error.WriteLine("agent: $msg"); exit 2 
 function Note([string]$msg) { [Console]::Error.WriteLine($msg) }
 
 function Show-Usage {
-    Get-Content -LiteralPath $PSCommandPath -TotalCount 20 | Select-Object -Skip 1 |
-        ForEach-Object { $_ -replace '^# ?', '' }
+    Get-Content -LiteralPath $PSCommandPath | Select-Object -Skip 1 |
+        ForEach-Object -Begin { $on = $true } -Process {
+            if ($on -and $_ -match '^#') { $_ -replace '^# ?', '' } else { $on = $false }
+        } | Where-Object { $_ -notmatch '^Keep this file ASCII-only' }
 }
 
 # PowerShell < 7.3 drops embedded double quotes when calling native programs.
@@ -116,6 +124,24 @@ switch ($cmd) {
         Sync-Back $rest[0] (Resolve-Path -LiteralPath $rest[1]).Path; exit 0
     }
     'config' { Invoke-Orchestrator @('config'); exit $LASTEXITCODE }
+    'review' {
+        if ($rest.Count -lt 1) { Fail 'usage: .\agent.bat review <task-id> [--policy P] [--model M] ...' }
+        $rid = [guid]::NewGuid().ToString('N').Substring(0, 12)
+        Invoke-Orchestrator (@('review') + $rest + @('--task-id', $rid))
+        $rrc = $LASTEXITCODE
+        $report = Join-Path (Join-Path (Get-TaskDir $rid) 'artifacts') 'REVIEW.md'
+        if (Test-Path -LiteralPath $report) { Note "report: $report" }
+        exit $rrc
+    }
+    'artifacts' {
+        $adir = if ($rest.Count -gt 0) { Join-Path (Get-TaskDir $rest[0]) 'artifacts' } else { $null }
+        if (-not $adir -or -not (Test-Path -LiteralPath $adir -PathType Container)) {
+            Fail 'usage: .\agent.bat artifacts <task-id> (no artifacts for that task)'
+        }
+        Get-ChildItem -LiteralPath $adir -Recurse -File | Where-Object { $_.Extension -ne '.json' } |
+            ForEach-Object { $_.FullName.Substring($adir.Length + 1) } | Sort-Object
+        exit 0
+    }
     'shell'  { & docker compose exec orchestrator bash; exit $LASTEXITCODE }
     'run'    { }
     'chat'   { }
@@ -125,6 +151,7 @@ switch ($cmd) {
 # ---------------------------------------------------------------- run / chat
 $workspace = $null
 $doSync = $true
+$allFiles = $false
 $inputs = New-Object System.Collections.Generic.List[string]
 $inputNames = New-Object System.Collections.Generic.List[string]
 $pass = New-Object System.Collections.Generic.List[string]
@@ -146,6 +173,7 @@ for ($i = 0; $i -lt $rest.Count; $i++) {
             $inputs.Add($full); $inputNames.Add((Split-Path -Leaf $full))
         }
         '--no-sync' { $doSync = $false }
+        '--all-files' { $allFiles = $true }
         default { $pass.Add($rest[$i]) }
     }
 }
@@ -153,6 +181,7 @@ for ($i = 0; $i -lt $rest.Count; $i++) {
 $id = [guid]::NewGuid().ToString('N').Substring(0, 12)
 $pass.Add('--task-id'); $pass.Add($id)
 $tarPath = $null
+$listPath = $null
 
 try {
     if (-not $workspace -and $inputs.Count -eq 0) {
@@ -170,7 +199,21 @@ try {
         New-Item -ItemType Directory -Force -Path $incoming | Out-Null
         $tarPath = Join-Path $incoming "$id.tar"
         $tarArgs = @('-cf', $tarPath, '--exclude=.git', '--exclude=node_modules', '--exclude=.venv', '--exclude=__pycache__')
-        if ($workspace) { $tarArgs += @('-C', $workspace, '.') }
+        # In a git work tree only non-ignored files go (build output, caches stay home).
+        $listed = @()
+        if ($workspace -and -not $allFiles -and (Get-Command git -ErrorAction SilentlyContinue)) {
+            $inside = & git -C $workspace rev-parse --is-inside-work-tree 2>$null
+            if ($LASTEXITCODE -eq 0 -and $inside -eq 'true') {
+                $listed = @(& git -C $workspace -c core.quotepath=off ls-files -co --exclude-standard |
+                    Where-Object { $_ -and (Test-Path -LiteralPath (Join-Rel $workspace $_)) })
+            }
+        }
+        if ($listed.Count -gt 0) {
+            Note "workspace is in a git repo: uploading $($listed.Count) non-ignored files (--all-files for everything)"
+            $listPath = Join-Path $incoming "$id.list"
+            [IO.File]::WriteAllLines($listPath, [string[]]$listed, (New-Object Text.UTF8Encoding $false))
+            $tarArgs += @('-C', $workspace, '-T', $listPath)
+        } elseif ($workspace) { $tarArgs += @('-C', $workspace, '.') }
         foreach ($p in $inputs) { $tarArgs += @('-C', (Split-Path -Parent $p), (Split-Path -Leaf $p)) }
         & tar @tarArgs
         if ($LASTEXITCODE -ne 0) { Fail "tar failed with exit code $LASTEXITCODE" }
@@ -179,6 +222,7 @@ try {
     }
 } finally {
     if ($tarPath) { Remove-Item -LiteralPath $tarPath -Force -ErrorAction SilentlyContinue }
+    if ($listPath) { Remove-Item -LiteralPath $listPath -Force -ErrorAction SilentlyContinue }
 }
 
 if ($workspace -and $doSync -and (Test-Path -LiteralPath (Join-Path (Get-TaskDir $id) 'changes.txt'))) {

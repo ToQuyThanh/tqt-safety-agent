@@ -10,7 +10,8 @@ say() { printf '\n==> %s\n' "$*"; }
 # shellcheck disable=SC1091
 set -a; . ./.env; set +a
 [ -n "${GOOGLE_CLOUD_API_KEY:-}${GEMINI_API_KEY:-}" ] || {
-  echo "No LLM key in .env: set GOOGLE_CLOUD_API_KEY (Vertex, default) or GEMINI_API_KEY"; exit 1; }
+  echo "No Gemini key in .env: set GOOGLE_CLOUD_API_KEY (Vertex, default) or GEMINI_API_KEY"
+  echo "(DEEPSEEK_API_KEY alone is not enough: the main agent defaults to gemini-4-hydrogen)"; exit 1; }
 
 set_env() {  # set_env KEY VALUE -> upsert into .env (no sed -i: GNU/BSD differ)
   awk -v k="$1" -v v="$2" 'BEGIN{done=0} $0 ~ "^"k"=" {print k"="v; done=1; next} {print}
@@ -91,6 +92,18 @@ if [ -n "${GEMINI_API_KEY:-}" ]; then
   for m in $models; do
     if grep -q "\"models/$m\"" <<<"$resp"; then echo "  OK   $m"; else echo "  MISS $m (not listed for this key)"; fi
   done
+fi
+if [ -n "${DEEPSEEK_API_KEY:-}" ]; then
+  say "Verifying DeepSeek key (scout subagent, --provider deepseek)"
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DEEPSEEK_API_KEY" \
+    https://api.deepseek.com/models) || code=000
+  case "$code" in
+    200)     echo "  OK   api.deepseek.com (scout subagent uses deepseek/deepseek-flash)" ;;
+    401|403) echo "  DeepSeek returned HTTP $code - check DEEPSEEK_API_KEY in .env"; exit 1 ;;
+    *)       echo "  WARN DeepSeek returned HTTP $code" ;;
+  esac
+else
+  echo "  (no DEEPSEEK_API_KEY: the scout subagent falls back to the task model)"
 fi
 
 say "Done. Try:  ./agent run \"Create hello.py that prints hi, then run it\""

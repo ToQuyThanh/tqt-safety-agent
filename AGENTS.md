@@ -30,7 +30,7 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 | `policies/` | Policy OpenShell (YAML), mỗi file một template. Mặc định `offline` (chỉ Gemini) |
 | `harness/` | Cấu hình pi: `_shared/` (settings, models, context, skills, extensions) + overlay theo profile |
 | `docs/` | Hướng dẫn: upload file, policy, harness |
-| `providers/` | Provider profile OpenShell (Gemini AI Studio) |
+| `providers/` | Provider profile OpenShell (Vertex, AI Studio, DeepSeek) |
 | `gateway/` | Template config gateway (`gateway.toml.tmpl`, render bởi bootstrap) |
 | `bootstrap.sh` | Setup idempotent: build, khởi động, đăng ký provider, xác minh model ID |
 | `agent` | CLI wrapper gọi orchestrator |
