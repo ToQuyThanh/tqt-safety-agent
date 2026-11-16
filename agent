@@ -1,69 +1,119 @@
 #!/usr/bin/env bash
 # CLI wrapper around the orchestrator container.
 #
-#   ./agent run "<prompt>" [options]       run a task and wait for it
-#       --workspace DIR     contents of DIR become the workspace (/sandbox/work)
-#       --input PATH        copy a file or dir into the workspace (repeatable)
+#   ./agent run "<prompt>" [options]        run a task and wait for it
+#   ./agent chat ["<first prompt>"] [options]  interactive pi TUI in a sandbox
+#       --workspace DIR     contents of DIR become the workspace (/sandbox/work);
+#                           the agent's changes are synced back into DIR at the end
+#       --no-sync           do not write changes back into --workspace
+#       --input PATH        copy a file or dir into the workspace (repeatable, never synced back)
 #       --profile NAME      harness profile (harness/<NAME>), default: default
 #       --policy NAME       sandbox policy (policies/<NAME>.yaml), default: from profile
 #       --provider NAME     vertex (default) | aistudio
 #       --model ID          gemini-4-hydrogen | gemini-4-argon | gemini-4-carbon
 #       --thinking LEVEL    off | minimal | low | medium | high
 #       --repo URL          https git repo cloned into workspace/repo
-#   ./agent chat ["<first prompt>"] [options]   interactive pi TUI in a sandbox (same options)
+#   ./agent sync <task-id> <dir>           apply a task's changes to <dir> (3-way, safe)
 #   ./agent status <task-id>               print status.json
 #   ./agent config                         list profiles, policies, providers, models
 #   ./agent logs <task-id>                 pi event stream (JSONL)
 #   ./agent shell                          shell in the orchestrator container
 #
-# Results: ./results/tasks/<task-id>/output/
+# Per task: results/tasks/<id>/input (before), work (after = /sandbox/work), changes.txt
 set -euo pipefail
 cd "$(dirname "$0")"
 export COPYFILE_DISABLE=1  # macOS tar: no ._AppleDouble files in uploads
 
 die() { echo "agent: $*" >&2; exit 2; }
-exec_orch() { docker compose exec -T orchestrator python /app/orchestrator.py "$@"; }
+orch()     { docker compose exec -T orchestrator python /app/orchestrator.py "$@"; }  # no TTY
+orch_tty() { docker compose exec    orchestrator python /app/orchestrator.py "$@"; }  # TTY (chat)
+new_id()   { od -An -N6 -tx1 /dev/urandom | tr -d ' \n'; }
+
+# sync_back <task-id> <dir> [skip-name...]
+# 3-way merge using results/tasks/<id>/input as the common base:
+#   agent changed a file you did not touch   -> written into <dir>
+#   agent deleted a file you did not touch   -> deleted from <dir>
+#   you also changed it while the agent ran  -> yours kept; agent's copy saved as <file>.agent-<id>
+# Top-level names in skip-name (the --input paths) are never written into <dir>.
+sync_back() {
+  local id=$1 dir=$2; shift 2
+  local t="results/tasks/$id" op path top s skip dst new base n_ok=0 n_conf=0 n_skip=0
+  [ -f "$t/changes.txt" ] || { echo "agent: no changes.txt for task $id (task failed early?)" >&2; return 1; }
+  [ -d "$dir" ] || die "sync: '$dir' is not a directory"
+  while IFS=$'\t' read -r op path; do
+    [ -n "$path" ] || continue
+    top=${path%%/*}; skip=0
+    for s in "$@"; do [ "$top" = "$s" ] && skip=1; done
+    if [ $skip -eq 1 ]; then n_skip=$((n_skip + 1)); continue; fi
+    dst="$dir/$path"; new="$t/work/$path"; base="$t/input/$path"
+    case "$op" in
+      A|M)
+        if [ ! -e "$dst" ] || { [ -f "$base" ] && cmp -s "$dst" "$base"; } || cmp -s "$dst" "$new"; then
+          mkdir -p "$(dirname "$dst")"; cp -p "$new" "$dst"
+          echo "  $op $path" >&2; n_ok=$((n_ok + 1))
+        else
+          cp -p "$new" "$dst.agent-$id"
+          echo "  ! $path changed locally too -> kept yours, agent's copy: $path.agent-$id" >&2
+          n_conf=$((n_conf + 1))
+        fi ;;
+      D)
+        if [ ! -e "$dst" ]; then :
+        elif cmp -s "$dst" "$base"; then rm -f "$dst"; echo "  D $path" >&2; n_ok=$((n_ok + 1))
+        else echo "  ! $path deleted by agent but changed locally -> kept" >&2; n_conf=$((n_conf + 1))
+        fi ;;
+    esac
+  done < "$t/changes.txt"
+  local extra=""; [ $n_skip -gt 0 ] && extra=", $n_skip --input files not synced"
+  echo "synced into $dir: $n_ok applied, $n_conf conflicts$extra" >&2
+}
 
 cmd=${1:-}; shift || true
 case "$cmd" in
-  status) [ -n "${1:-}" ] || die "usage: ./agent status <task-id>"
-          cat "results/tasks/$1/status.json" ;;
-  logs)   [ -n "${1:-}" ] || die "usage: ./agent logs <task-id>"
-          cat "results/tasks/$1/events.jsonl" ;;
-  config) exec_orch config ;;
+  status) [ -n "${1:-}" ] || die "usage: ./agent status <task-id>"; cat "results/tasks/$1/status.json" ;;
+  logs)   [ -n "${1:-}" ] || die "usage: ./agent logs <task-id>"; cat "results/tasks/$1/events.jsonl" ;;
+  sync)   [ -n "${2:-}" ] || die "usage: ./agent sync <task-id> <dir>"; sync_back "$1" "$2" ;;
+  config) orch config ;;
   shell)  docker compose exec orchestrator bash ;;
   run|chat)
-    workspace=""; inputs=(); pass=()
+    workspace=""; sync=1; inputs=(); input_names=(); pass=()
     while [ $# -gt 0 ]; do
       case "$1" in
         --workspace) [ -d "${2:-}" ] || die "--workspace needs an existing directory"
-                     workspace=$2; shift 2 ;;
+                     workspace=$(cd "$2" && pwd); shift 2 ;;
         --input)     [ -e "${2:-}" ] || die "--input: '${2:-}' does not exist"
-                     inputs+=("$2"); shift 2 ;;
+                     inputs+=("$2"); input_names+=("$(basename "$2")"); shift 2 ;;
+        --no-sync)   sync=0; shift ;;
         *)           pass+=("$1"); shift ;;
       esac
     done
-    tty_orch() { docker compose exec orchestrator python /app/orchestrator.py "$@"; }
+    id=$(new_id)
+    pass+=(--task-id "$id")
+    rc=0
     if [ -z "$workspace" ] && [ ${#inputs[@]} -eq 0 ]; then
-      if [ "$cmd" = chat ]; then tty_orch chat ${pass[@]+"${pass[@]}"}; else exec_orch run ${pass[@]+"${pass[@]}"} </dev/null; fi
-      exit
+      if [ "$cmd" = chat ]; then orch_tty chat "${pass[@]}" || rc=$?
+      else orch run "${pass[@]}" </dev/null || rc=$?; fi
+    else
+      # One tar: workspace contents at the root, each --input under its basename.
+      # .git, node_modules, .venv and __pycache__ are skipped to keep uploads small.
+      tar_args=(--exclude=.git --exclude=node_modules --exclude=.venv --exclude=__pycache__)
+      [ -n "$workspace" ] && tar_args+=(-C "$workspace" .)
+      for p in ${inputs[@]+"${inputs[@]}"}; do
+        abs=$(cd "$(dirname "$p")" && pwd)/$(basename "$p")
+        tar_args+=(-C "$(dirname "$abs")" "$(basename "$abs")")
+      done
+      if [ "$cmd" = run ]; then
+        tar -cf - "${tar_args[@]}" | orch run "${pass[@]}" --input-tar - || rc=$?
+      else  # chat owns stdin (the terminal): hand the inputs over as a file under results/ (= /data)
+        mkdir -p results/.incoming
+        trap 'rm -f "results/.incoming/$id.tar"' EXIT
+        tar -cf "results/.incoming/$id.tar" "${tar_args[@]}"
+        orch_tty chat "${pass[@]}" --input-tar "/data/.incoming/$id.tar" || rc=$?
+      fi
     fi
-    # Build one tar stream: workspace contents at the root, each --input under its basename.
-    # .git, node_modules, .venv and __pycache__ are skipped to keep uploads small.
-    tar_args=(--exclude=.git --exclude=node_modules --exclude=.venv --exclude=__pycache__)
-    [ -n "$workspace" ] && tar_args+=(-C "$(cd "$workspace" && pwd)" .)
-    for p in ${inputs[@]+"${inputs[@]}"}; do
-      abs=$(cd "$(dirname "$p")" && pwd)/$(basename "$p")
-      tar_args+=(-C "$(dirname "$abs")" "$(basename "$abs")")
-    done
-    if [ "$cmd" = run ]; then
-      tar -cf - "${tar_args[@]}" | exec_orch run ${pass[@]+"${pass[@]}"} --input-tar -
-    else  # chat owns stdin (the terminal): pass the inputs as a file under results/ (= /data)
-      mkdir -p results/.incoming
-      tarname="$(date +%s)-$$.tar"
-      trap 'rm -f "results/.incoming/$tarname"' EXIT
-      tar -cf "results/.incoming/$tarname" "${tar_args[@]}"
-      tty_orch chat ${pass[@]+"${pass[@]}"} --input-tar "/data/.incoming/$tarname"
-    fi ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
+    if [ -n "$workspace" ] && [ $sync -eq 1 ] && [ -f "results/tasks/$id/changes.txt" ]; then
+      echo "" >&2
+      sync_back "$id" "$workspace" ${input_names[@]+"${input_names[@]}"}
+    fi
+    exit $rc ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
 esac

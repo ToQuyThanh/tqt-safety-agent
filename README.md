@@ -31,11 +31,11 @@ docker compose (máy Linux có Docker Engine >= 28)
 ### Luồng 1 task
 
 1. Chọn `profile` (harness), `policy`, `provider` và `model`. Thứ tự ưu tiên: tham số của request, rồi `profile.json`, rồi `.env`.
-2. Stage đầu vào vào `results/tasks/<id>/work/`: file upload, `--workspace`, `--input`, hoặc `--repo` (orchestrator tự clone).
+2. Stage đầu vào vào `results/tasks/<id>/input/`: file upload, `--workspace`, `--input`, hoặc `--repo` (orchestrator tự clone).
 3. `openshell sandbox create --from tqt-sandbox:0.2.0 --policy policies/<policy>.yaml --provider <vertex|gemini> --detach` (chỉ gắn provider của task).
 4. Đẩy `harness/_shared` + `harness/<profile>` vào `/sandbox/.pi/agent`, và workspace vào `/sandbox/work` (stream `tar` qua `sandbox exec`).
 5. `pi --mode json --no-session --model <model> "<prompt>"`, event lưu vào `events.jsonl`.
-6. Kéo `/sandbox/work` về `results/tasks/<id>/output/`, rồi xoá sandbox.
+6. Mirror `/sandbox/work` về `results/tasks/<id>/work/`, ghi `changes.txt`, rồi xoá sandbox. Wrapper đồng bộ thay đổi ngược về `--workspace` (merge 3 chiều).
 
 ## Chọn model
 
@@ -127,8 +127,14 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
 ./agent run "Chạy test và sửa lỗi" --workspace ~/code/myapp --policy python
 ./agent run "Tóm tắt" --input ./report.pdf --input ./data.csv
 ./agent run "Review bảo mật" --workspace ./myapp --profile security-review
+./agent chat --workspace ~/code/myapp --policy python   # TUI của pi trong sandbox
 ./agent status <task-id>     # hoặc: ./agent logs <task-id>
+./agent sync <task-id> <dir> # áp lại thay đổi của một task vào thư mục
 ```
+
+Với `--workspace`, thay đổi của agent được **ghi ngược về thư mục của bạn** khi task kết thúc. File bạn tự sửa trong lúc đó không bị ghi đè; xem [docs/files.md](docs/files.md#đồng-bộ-ngược-về---workspace). Dùng `--no-sync` nếu chỉ muốn xem kết quả trong `results/`.
+
+`chat` mở TUI đầy đủ của pi (gõ lệnh như `/model`, `/skill:...`, `/fix-tests`) bên trong một sandbox, dùng cùng policy, harness và key như `run`. Thoát bằng Ctrl+D; session được lưu ở `results/tasks/<id>/session/`.
 
 HTTP API (`127.0.0.1:3000`; từ máy khác dùng `ssh -L 3000:127.0.0.1:3000 user@server` hoặc Tailscale):
 
@@ -139,7 +145,8 @@ HTTP API (`127.0.0.1:3000`; từ máy khác dùng `ssh -L 3000:127.0.0.1:3000 us
 | `POST` | `/tasks` | `{"prompt", "profile"?, "policy"?, "provider"?, "model"?, "thinking"?, "upload_id"?, "repo"?}` |
 | `GET` | `/tasks/<id>` | `status.json` |
 | `GET` | `/tasks/<id>/events` | Event JSONL của pi |
-| `GET` | `/tasks/<id>/output.tar.gz` | Workspace sau khi task chạy xong |
+| `GET` | `/tasks/<id>/output.tar.gz` | Workspace sau khi task chạy xong (`work/`) |
+| `GET` | `/tasks/<id>/changes` | Danh sách thay đổi A/M/D |
 
 Hướng dẫn chi tiết:
 - [docs/files.md](docs/files.md): upload file/thư mục, lấy kết quả

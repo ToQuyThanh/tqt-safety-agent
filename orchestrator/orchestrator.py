@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import hashlib
 import re
 import shutil
 import subprocess
@@ -55,6 +56,7 @@ ALLOWED_MODELS = {"gemini-4-hydrogen", "gemini-4-argon", "gemini-4-carbon"}
 THINKING_LEVELS = {"off", "minimal", "low", "medium", "high"}
 TIMEOUT = int(os.environ.get("TASK_TIMEOUT_SECONDS", "1800"))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "200")) * 1024 * 1024
+CHAT_SYNC_SECONDS = float(os.environ.get("CHAT_SYNC_SECONDS", "5"))  # 0 = only at exit
 SLOTS = threading.BoundedSemaphore(int(os.environ.get("MAX_PARALLEL_SANDBOXES", "2")))
 
 SANDBOX_WORK = "/sandbox/work"
@@ -231,34 +233,80 @@ def push_dir(name: str, src: Path, dest: str = SANDBOX_WORK, exclude: tuple[str,
     tar.wait()
 
 
-def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK) -> None:
-    """Copy a sandbox dir (default /sandbox/work) back out via a tar stream."""
-    dest.mkdir(parents=True, exist_ok=True)
-    # Skip bulky, regenerable dirs (dependencies, caches).
-    excl = [f"--exclude={d}" for d in (".venv", "node_modules", "__pycache__", ".pytest_cache")]
+PULL_EXCLUDES = (".venv", "node_modules", "__pycache__", ".pytest_cache")  # bulky, regenerable
+
+
+def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK) -> bool:
+    """Mirror a sandbox dir (default /sandbox/work) into `dest` via a tar stream.
+    Extracts into a temp dir and swaps it in, so `dest` is never half-written and
+    files deleted in the sandbox disappear here too. Returns False on failure
+    (dest is then left untouched)."""
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    excl = [f"--exclude={d}" for d in PULL_EXCLUDES]
     exp = subprocess.Popen(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--",
-                            "tar", "-C", src, *excl, "-cf", "-", "."], stdout=subprocess.PIPE)
-    subprocess.run(["tar", "-C", str(dest), "--no-same-owner", "-xf", "-"], stdin=exp.stdout, check=False)
+                            "tar", "-C", src, *excl, "-cf", "-", "."],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    untar = subprocess.run(["tar", "-C", str(tmp), "--no-same-owner", "-xf", "-"],
+                           stdin=exp.stdout, stderr=subprocess.DEVNULL, check=False)
     exp.wait()
+    if exp.returncode != 0 or untar.returncode != 0:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return False
+    old = dest.with_name(f".{dest.name}.old")
+    shutil.rmtree(old, ignore_errors=True)
+    if dest.exists():
+        dest.rename(old)
+    tmp.rename(dest)
+    shutil.rmtree(old, ignore_errors=True)
+    return True
+
+
+def tree_digest(root: Path) -> dict[str, str]:
+    """{relative posix path: sha256} for every regular file under root."""
+    out = {}
+    if root.is_dir():
+        for f in root.rglob("*"):
+            if f.is_file() and not f.is_symlink():
+                out[f.relative_to(root).as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
+    return out
+
+
+def write_changes(task_dir: Path) -> dict:
+    """Compare input/ (before) with work/ (after). Writes changes.txt as
+    'A|M|D<TAB>path' lines (read by the ./agent sync step) and returns counts."""
+    before, after = tree_digest(task_dir / "input"), tree_digest(task_dir / "work")
+    rows = [("A", p) for p in sorted(after.keys() - before.keys())]
+    rows += [("M", p) for p in sorted(before.keys() & after.keys()) if before[p] != after[p]]
+    rows += [("D", p) for p in sorted(before.keys() - after.keys())
+             if not any(part in PULL_EXCLUDES for part in p.split("/"))]
+    (task_dir / "changes.txt").write_text("".join(f"{op}\t{p}\n" for op, p in rows))
+    return {k: sum(1 for op, _ in rows if op == k) for k in ("A", "M", "D")}
 
 
 # --------------------------------------------------------------------------- tasks
 
 def new_task(prompt: str, opts: dict, repo: str | None = None, upload_id: str | None = None,
-             mode: str = "run") -> str:
-    """Validate, create the task dir with inputs staged in work/, return task id."""
+             mode: str = "run", task_id: str | None = None) -> str:
+    """Validate, create the task dir with inputs staged in input/, return task id.
+    input/ = workspace before the task, work/ = workspace after (mirrors /sandbox/work)."""
     if mode == "run" and not prompt.strip():
         raise TaskError("prompt is empty")
     if repo and not re.match(r"^https://[\w.-]+/[\w./-]+$", repo):
         raise TaskError("repo must be an https:// git URL")
     if upload_id and not (ID_RE.match(upload_id) and (DATA_DIR / "uploads" / upload_id).is_dir()):
         raise TaskError(f"unknown upload_id {upload_id!r}")
-    task_id = uuid.uuid4().hex[:12]
+    if task_id is not None and not ID_RE.match(task_id):
+        raise TaskError("task id must be 12 lowercase hex chars")
+    task_id = task_id or uuid.uuid4().hex[:12]
     task_dir = DATA_DIR / "tasks" / task_id
-    work = task_dir / "work"
-    work.mkdir(parents=True)
+    if task_dir.exists():
+        raise TaskError(f"task {task_id} already exists")
+    staged = task_dir / "input"
+    staged.mkdir(parents=True)
     if upload_id:
-        shutil.copytree(DATA_DIR / "uploads" / upload_id, work, dirs_exist_ok=True)
+        shutil.copytree(DATA_DIR / "uploads" / upload_id, staged, dirs_exist_ok=True)
     write_status(task_dir, {"id": task_id, "mode": mode, "status": "queued", "prompt": prompt[:500],
                             "repo": repo, "upload_id": upload_id, **opts, "created": time.time()})
     return task_id
@@ -266,9 +314,9 @@ def new_task(prompt: str, opts: dict, repo: str | None = None, upload_id: str | 
 
 def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None) -> None:
     """Create the sandbox and push harness + workspace into it."""
-    work = task_dir / "work"
+    staged = task_dir / "input"
     if repo:  # clone on the orchestrator side so the sandbox needs no GitHub egress
-        sh("git", "clone", "--depth", "1", repo, str(work / "repo"))
+        sh("git", "clone", "--depth", "1", repo, str(staged / "repo"))
     sh("openshell", "sandbox", "create", "--name", name, "--from", SANDBOX_IMAGE,
        "--policy", str(POLICY_DIR / f"{opts['policy']}.yaml"),
        "--provider", PROVIDERS[opts["provider"]]["openshell"], "--detach", "--", "sleep", "infinity")
@@ -277,8 +325,9 @@ def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None) -> 
     push_dir(name, HARNESS_DIR / opts["profile"], SANDBOX_AGENT_DIR, exclude=("profile.json",))
     if opts["provider"] == "vertex" and VERTEX_PROJECT:
         push_vertex_models(name, opts["profile"])
-    if any(work.iterdir()):
-        push_dir(name, work)
+    if any(staged.iterdir()):
+        push_dir(name, staged)
+    shutil.copytree(staged, task_dir / "work", dirs_exist_ok=True)  # work/ starts equal to input/
 
 
 def push_vertex_models(name: str, profile: str) -> None:
@@ -318,11 +367,12 @@ def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None) -> 
                           "--timeout", str(TIMEOUT), *PI_ENV, "--", *pi, prompt,
                           check=False, stdin=subprocess.DEVNULL,  # else pi waits on piped stdin
                           stdout=events, stderr=err, timeout=TIMEOUT + 60)
-            pull_dir(name, task_dir / "output")
+            synced = pull_dir(name, task_dir / "work")
             summary, llm_error, usage = parse_events(task_dir / "events.jsonl")
-            ok = proc.returncode == 0 and not llm_error
+            ok = proc.returncode == 0 and not llm_error and synced
             status.update(status="done" if ok else "failed", exit_code=proc.returncode,
-                          summary=summary, error=llm_error, usage=usage)
+                          summary=summary, error=llm_error or (None if synced else "workspace pull failed"),
+                          usage=usage, changes=write_changes(task_dir))
         except Exception as exc:  # noqa: BLE001 - report every failure in status
             status.update(status="error", error=str(exc))
         finally:
@@ -334,7 +384,8 @@ def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None) -> 
 
 def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "") -> dict:
     """Interactive pi TUI inside the sandbox, attached to this process's terminal.
-    The session JSONL and the workspace are pulled back when pi exits."""
+    results/tasks/<id>/work mirrors /sandbox/work every CHAT_SYNC_SECONDS and at exit;
+    the session JSONL is pulled when pi exits."""
     if not sys.stdin.isatty():
         raise TaskError("chat needs a terminal (use `docker compose exec`, without -T)")
     task_dir = DATA_DIR / "tasks" / task_id
@@ -352,13 +403,28 @@ def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "
         term = [a for kv in (f"TERM={os.environ.get('TERM', 'xterm-256color')}",
                              f"COLORTERM={os.environ.get('COLORTERM', 'truecolor')}")
                 for a in ("--env", kv)]
+        # Keep results/tasks/<id>/work mirrored with /sandbox/work while the TUI runs.
+        stop = threading.Event()
+
+        def mirror() -> None:
+            while not stop.wait(CHAT_SYNC_SECONDS):
+                pull_dir(name, task_dir / "work")
+
+        syncer = threading.Thread(target=mirror, daemon=True)
+        if CHAT_SYNC_SECONDS > 0:
+            syncer.start()
         # No stdout redirect: pi draws its TUI straight onto the user's terminal.
         proc = subprocess.run(["openshell", "sandbox", "exec", "-n", name, "--tty",
                                "--workdir", SANDBOX_WORK, *PI_ENV, *term, "--", *pi])
+        stop.set()
+        if syncer.is_alive():
+            syncer.join()
         print("\nSaving workspace and session...", file=sys.stderr)
-        pull_dir(name, task_dir / "output")
+        synced = pull_dir(name, task_dir / "work")
         pull_dir(name, task_dir / "session", SANDBOX_SESSION_DIR)
-        status.update(status="done" if proc.returncode == 0 else "failed", exit_code=proc.returncode)
+        status.update(status="done" if proc.returncode == 0 and synced else "failed",
+                      exit_code=proc.returncode, changes=write_changes(task_dir),
+                      error=None if synced else "workspace pull failed")
     except Exception as exc:  # noqa: BLE001 - report every failure in status
         status.update(status="error", error=str(exc))
     finally:
@@ -450,8 +516,13 @@ class Handler(BaseHTTPRequestHandler):
             task_dir = DATA_DIR / "tasks" / parts[1]
             if len(parts) == 2 and (task_dir / "status.json").exists():
                 return self._json(200, json.loads((task_dir / "status.json").read_text()))
-            if parts[2:] == ["output.tar.gz"] and (task_dir / "output").is_dir():
-                return self._send_tar(task_dir / "output", f"{parts[1]}-output.tar.gz")
+            if parts[2:] == ["output.tar.gz"]:
+                # New layout: input/ (before) + work/ (after). Old tasks: work/ (before) + output/.
+                src = task_dir / ("work" if (task_dir / "input").is_dir() else "output")
+                if src.is_dir():
+                    return self._send_tar(src, f"{parts[1]}-output.tar.gz")
+            if parts[2:] == ["changes"] and (task_dir / "changes.txt").exists():
+                return self._send_file(task_dir / "changes.txt", "text/plain; charset=utf-8")
             if parts[2:] == ["events"] and (task_dir / "events.jsonl").exists():
                 return self._send_file(task_dir / "events.jsonl", "application/x-ndjson")
         self._json(404, {"error": "not found"})
@@ -492,6 +563,7 @@ def main() -> None:
         r.add_argument("--thinking")
         r.add_argument("--repo")
         r.add_argument("--input-tar", help="tar of input files: a path, or '-' for stdin (run only)")
+        r.add_argument("--task-id", help="12 hex chars; lets the CLI wrapper find the task afterwards")
     a = p.parse_args()
     ensure_gateway()  # CLI registration is cheap and idempotent; not persisted
 
@@ -509,7 +581,7 @@ def main() -> None:
                 src = sys.stdin.buffer if a.input_tar == "-" else open(a.input_tar, "rb")
                 with src:
                     upload_id = save_upload(src, 0, None)
-            task_id = new_task(a.prompt, opts, a.repo, upload_id, mode=a.cmd)
+            task_id = new_task(a.prompt, opts, a.repo, upload_id, mode=a.cmd, task_id=a.task_id)
         except TaskError as exc:
             sys.exit(f"error: {exc}")
         if a.cmd == "chat":
@@ -517,7 +589,7 @@ def main() -> None:
                 st = chat_task(task_id, opts, a.repo, a.prompt)
             except TaskError as exc:
                 sys.exit(f"error: {exc}")
-            print(f"\nchat {task_id}: {st['status']} - workspace: results/tasks/{task_id}/output/ "
+            print(f"\nchat {task_id}: {st['status']} - workspace: results/tasks/{task_id}/work/ "
                   f"session: results/tasks/{task_id}/session/", file=sys.stderr)
             sys.exit(0 if st["status"] == "done" else 1)
         print(f"task {task_id}: profile={opts['profile']} policy={opts['policy']} "
