@@ -1,0 +1,42 @@
+# Sandbox policy for coding tasks. Deny-by-default:
+# - filesystem: writable only /sandbox (workspace + pi state) and /tmp
+# - network: only the Gemini API, only from the node binary (pi).
+# Network rules can be changed live: openshell policy set <sandbox> --policy ... --wait
+version: 1
+
+landlock:
+  compatibility: best_effort   # TODO: hard_requirement once host kernel >= 5.13 is confirmed
+
+process:
+  run_as_user: "1500"
+  run_as_group: "1500"
+
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /lib, /etc, /bin, /opt]
+  read_write: [/sandbox, /tmp]
+
+network_policies:
+  # Gemini API (Google AI Studio). The API key is injected by the gateway
+  # provider (x-goog-api-key header); the sandbox only holds a placeholder.
+  gemini_api:
+    endpoints:
+      - host: generativelanguage.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/local/bin/node
+
+  # Uncomment per task type when the agent must install packages.
+  # npm_registry:
+  #   endpoints:
+  #     - host: registry.npmjs.org
+  #       port: 443
+  #       protocol: rest
+  #       enforcement: enforce
+  #       access: read-only
+  #       allow_encoded_slash: true
+  #   binaries:
+  #     - path: /usr/local/bin/node

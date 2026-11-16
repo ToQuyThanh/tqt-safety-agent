@@ -1,0 +1,12 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "google": {
+      "apiKey": "$GEMINI_API_KEY",
+      "models": [
+        { "id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "api": "google-generative-ai", "reasoning": true, "input": ["text", "image"] },
+        { "id": "gemini-4-carbon",   "name": "Gemini 4 Carbon",   "api": "google-generative-ai", "reasoning": true, "input": ["text", "image"] }
+      ]
+    }
+  }
+}

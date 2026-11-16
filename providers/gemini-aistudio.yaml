@@ -1,0 +1,25 @@
+# OpenShell provider profile for Google AI Studio (Gemini API).
+# No built-in profile exists for AI Studio (only google-vertex-ai), so we
+# declare one. The real key stays in the gateway; sandboxes get a placeholder
+# that the proxy swaps into the x-goog-api-key header on the way out.
+id: gemini-aistudio
+display_name: Google AI Studio
+description: Gemini API (generativelanguage.googleapis.com) with an AI Studio key
+category: inference
+inference_capable: true
+credentials:
+  - name: api_key
+    description: Google AI Studio API key
+    env_vars: [GEMINI_API_KEY]
+    required: true
+    auth_style: header
+    header_name: x-goog-api-key
+discovery:
+  credentials: [api_key]
+endpoints:
+  - host: generativelanguage.googleapis.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+binaries: [/usr/local/bin/node, /usr/bin/curl]

@@ -1,0 +1,92 @@
+# tqt-safety-agent: OpenShell gateway + orchestrator, one compose file.
+# Sandboxes are NOT services here: the gateway creates them dynamically via the
+# Docker socket (OPENSHELL_COMPUTE_DRIVER=docker).
+name: tqt-safety-agent
+
+x-openshell-version: &osver "0.1.8"
+
+services:
+  # One-shot (idempotent): make the state volume writable for uid 1000.
+  gateway-init:
+    image: busybox:1.37
+    command: ["chown", "-R", "1000:1000", "/var/openshell"]
+    volumes:
+      - openshell-state:/var/openshell
+    restart: "no"
+
+  # One-shot (idempotent): generate the sandbox launch-signing (JWT) bundle the
+  # Docker driver requires. Kept in the state volume; never leaves this host.
+  gateway-pki:
+    image: ghcr.io/nvidia/openshell/gateway:0.1.8
+    depends_on:
+      gateway-init:
+        condition: service_completed_successfully
+    entrypoint: ["/usr/local/bin/openshell-gateway"]
+    command: ["generate-certs", "--output-dir", "/var/openshell/tls"]
+    volumes:
+      - openshell-state:/var/openshell
+    restart: "no"
+
+  gateway:
+    image: ghcr.io/nvidia/openshell/gateway:0.1.8
+    restart: unless-stopped
+    depends_on:
+      gateway-pki:
+        condition: service_completed_successfully
+    group_add:
+      - "${DOCKER_GID:-docker}"
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
+    volumes:
+      - openshell-state:/var/openshell
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./gateway/gateway.toml:/etc/openshell/gateway.toml:ro   # rendered by bootstrap.sh
+    environment:
+      OPENSHELL_GATEWAY_CONFIG: /etc/openshell/gateway.toml
+      # Image has no HOME: keep the credential encryption key in the state volume.
+      HOME: /var/openshell
+      XDG_STATE_HOME: /var/openshell/state
+      OPENSHELL_BIND_ADDRESS: 0.0.0.0
+      OPENSHELL_SERVER_PORT: "8080"
+      OPENSHELL_COMPUTE_DRIVER: docker
+      OPENSHELL_DB_URL: sqlite:/var/openshell/openshell.db
+      # Plain HTTP + no user auth (see gateway/gateway.toml). Safe only because
+      # the port is bound to 127.0.0.1 and the compose network is private.
+      OPENSHELL_DISABLE_TLS: "true"
+
+  orchestrator:
+    build:
+      context: .
+      dockerfile: orchestrator/Dockerfile
+      args:
+        OPENSHELL_VERSION: *osver
+    image: tqt-orchestrator:0.1.0
+    restart: unless-stopped
+    # Run as the host user so ./results stays owned by you, not root.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on: [gateway]
+    env_file: .env
+    environment:
+      OPENSHELL_GATEWAY_URL: http://gateway:8080
+      SANDBOX_IMAGE: tqt-sandbox:0.1.0
+      DATA_DIR: /data
+      HOME: /tmp/home   # created at runtime, owned by HOST_UID (CLI config lives here)
+    ports:
+      - "127.0.0.1:${API_PORT:-3000}:3000"
+    volumes:
+      - ./results:/data   # task status, pi events, downloaded workspace
+      - ./policies:/app/policies:ro
+      - ./providers:/app/providers:ro
+
+  # Build-only service: produces the image the gateway launches as a sandbox.
+  sandbox-image:
+    build:
+      context: .
+      dockerfile: sandbox-image/Dockerfile
+    image: tqt-sandbox:0.1.0
+    entrypoint: ["true"]
+    restart: "no"
+    profiles: ["build"]
+
+volumes:
+  openshell-state: {}

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Thin wrapper: ./agent run "<prompt>" [--model gemini-4-argon] [--repo URL]
+#               ./agent status <task-id>
+set -euo pipefail
+cd "$(dirname "$0")"
+case "${1:-}" in
+  status) docker compose exec -T orchestrator cat "/data/tasks/$2/status.json" ;;
+  shell)  docker compose exec orchestrator bash ;;
+  *)      docker compose exec -T orchestrator python /app/orchestrator.py "$@" ;;
+esac

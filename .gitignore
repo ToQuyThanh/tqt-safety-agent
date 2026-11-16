@@ -218,3 +218,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# tqt-safety-agent
+.env
+results/
+gateway/gateway.toml
