@@ -1,0 +1,132 @@
+# One-time (idempotent) setup for Windows + Docker Desktop (WSL2 backend).
+# PowerShell port of bootstrap.sh. Works on Windows PowerShell 5.1 and PowerShell 7+.
+#
+#   .\bootstrap.bat            (from cmd / Explorer: bypasses execution policy)
+#   .\bootstrap.ps1            (from PowerShell, if scripts are allowed)
+#
+# Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less files as ANSI.
+
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $PSScriptRoot
+
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+$SupervisorImage = 'ghcr.io/nvidia/openshell/supervisor:0.1.8'
+
+function Say([string]$msg) { Write-Host ''; Write-Host "==> $msg" -ForegroundColor Cyan }
+function Fail([string]$msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
+
+# Native commands do not throw on non-zero exit in PS 5.1; check explicitly.
+function Invoke-Native {
+    param([Parameter(Mandatory)][string]$Exe, [string[]]$ArgList = @(), [switch]$Quiet)
+    if ($Quiet) { & $Exe @ArgList *> $null } else { & $Exe @ArgList }
+    if ($LASTEXITCODE -ne 0) { Fail "'$Exe $($ArgList -join ' ')' exited with code $LASTEXITCODE" }
+}
+
+# .env helpers: compose expects plain KEY=VALUE, UTF-8 without BOM, LF line endings.
+function Read-DotEnv {
+    $map = @{}
+    foreach ($line in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '.env'))) {
+        if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { $map[$Matches[1]] = $Matches[2].Trim() }
+    }
+    return $map
+}
+
+function Set-DotEnv([string]$Key, [string]$Value) {
+    $path = Join-Path $PSScriptRoot '.env'
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $found = $false
+    foreach ($line in [IO.File]::ReadAllLines($path)) {
+        if ($line -match "^$([regex]::Escape($Key))=") { $lines.Add("$Key=$Value"); $found = $true }
+        else { $lines.Add($line) }
+    }
+    if (-not $found) { $lines.Add("$Key=$Value") }
+    [IO.File]::WriteAllText($path, (($lines -join "`n") + "`n"), $Utf8NoBom)
+}
+
+# ---------------------------------------------------------------- .env
+if (-not (Test-Path -LiteralPath '.env')) {
+    $example = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '.env.example')) -replace "`r`n", "`n"
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot '.env'), $example, $Utf8NoBom)
+    Write-Host 'Created .env - fill GEMINI_API_KEY (notepad .env), then rerun bootstrap.bat.'
+    exit 1
+}
+# Normalise an .env edited in Notepad (CRLF / BOM) so compose parses it cleanly.
+$raw = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '.env'))
+$clean = $raw.TrimStart([char]0xFEFF) -replace "`r`n", "`n"
+if ($clean -ne $raw) { [IO.File]::WriteAllText((Join-Path $PSScriptRoot '.env'), $clean, $Utf8NoBom) }
+
+$envMap = Read-DotEnv
+if (-not $envMap['GEMINI_API_KEY']) { Fail 'GEMINI_API_KEY is empty in .env' }
+$gatewayPort = if ($envMap['GATEWAY_PORT']) { $envMap['GATEWAY_PORT'] } else { '8080' }
+
+# ---------------------------------------------------------------- checks
+Say 'Host checks'
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { Fail 'docker not found. Install/start Docker Desktop first.' }
+& docker info --format '{{.ServerVersion}}' *> $null
+if ($LASTEXITCODE -ne 0) { Fail 'Docker engine is not reachable. Start Docker Desktop and wait until it is running.' }
+$serverOs = (& docker version --format '{{.Server.Os}}').Trim()
+if ($serverOs -ne 'linux') { Fail "Docker is in '$serverOs' containers mode. Right-click Docker Desktop tray icon > Switch to Linux containers." }
+Write-Host "Docker $((& docker version --format '{{.Server.Version}}').Trim()) ($serverOs)"
+Write-Host "Engine kernel: $((& docker info --format '{{.KernelVersion}}').Trim()) (Landlock needs >= 5.13)"
+
+# ---------------------------------------------------------------- host values
+Say 'Writing host-specific values to .env'
+# Read docker.sock owner/mode as containers see it (it lives in the Docker Desktop VM).
+$sock = (& docker run --rm -v /var/run/docker.sock:/var/run/docker.sock busybox:1.37 stat -c '%g %a' /var/run/docker.sock)
+if ($LASTEXITCODE -ne 0 -or -not $sock) { Fail 'Could not inspect /var/run/docker.sock from a container.' }
+$sockGid, $sockMode = ($sock.Trim() -split '\s+')
+Write-Host "docker.sock inside containers: gid=$sockGid mode=$sockMode"
+Set-DotEnv 'DOCKER_GID' $sockGid
+# Gateway runs as uid 1000 + DOCKER_GID; if that group cannot write the socket,
+# run it as root inside its container (it already controls Docker).
+$groupDigit = [int]::Parse($sockMode.Substring($sockMode.Length - 2, 1))
+Set-DotEnv 'GATEWAY_UID' $(if ($groupDigit -band 2) { '1000' } else { '0' })
+# Windows has no uid/gid; bind mounts from Windows ignore ownership anyway.
+Set-DotEnv 'HOST_UID' '1000'
+Set-DotEnv 'HOST_GID' '1000'
+New-Item -ItemType Directory -Force -Path 'results' | Out-Null
+
+Say "Rendering gateway/gateway.toml (port $gatewayPort)"
+$tmpl = [IO.File]::ReadAllText((Join-Path (Join-Path $PSScriptRoot 'gateway') 'gateway.toml.tmpl')) -replace "`r`n", "`n"
+[IO.File]::WriteAllText((Join-Path (Join-Path $PSScriptRoot 'gateway') 'gateway.toml'), ($tmpl -replace '__GATEWAY_PORT__', $gatewayPort), $Utf8NoBom)
+
+# ---------------------------------------------------------------- build + start
+Say 'Pulling OpenShell images'
+Invoke-Native docker @('pull', '-q', $SupervisorImage)
+
+Say 'Building images (orchestrator + sandbox)'
+Invoke-Native docker @('compose', '--profile', 'build', 'build')
+
+Say 'Starting gateway + orchestrator'
+Invoke-Native docker @('compose', 'up', '-d', 'gateway', 'orchestrator')
+
+Say 'Waiting for gateway'
+$ready = $false
+for ($i = 0; $i -lt 30; $i++) {
+    & docker compose exec -T orchestrator sh -c 'openshell gateway add http://gateway:8080 --local --name compose >/dev/null 2>&1; openshell gateway select compose >/dev/null 2>&1; openshell status' *> $null
+    if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+    Start-Sleep -Seconds 2
+}
+if (-not $ready) { Fail 'Gateway did not become ready. Check: docker compose logs gateway --tail 50' }
+
+Say 'Registering Gemini provider'
+Invoke-Native docker @('compose', 'exec', '-T', 'orchestrator', 'python', '/app/orchestrator.py', 'setup')
+
+# ---------------------------------------------------------------- verify key
+Say 'Verifying Gemini 4 model IDs for this key'
+try {
+    $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 `
+        -Uri 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000' `
+        -Headers @{ 'x-goog-api-key' = $envMap['GEMINI_API_KEY'] }
+} catch {
+    $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 'n/a' }
+    Fail "Gemini API returned HTTP $code - check GEMINI_API_KEY in .env, then rerun bootstrap.bat"
+}
+foreach ($m in 'gemini-4-hydrogen', 'gemini-4-argon', 'gemini-4-carbon') {
+    if ($resp.Content -match "`"models/$m`"") { Write-Host "  OK   $m" -ForegroundColor Green }
+    else { Write-Host "  MISS $m (not listed for this key)" -ForegroundColor Yellow }
+}
+
+Say 'Done. Try:'
+Write-Host '  docker compose exec -T orchestrator python /app/orchestrator.py run "Create hello.py that prints hi, then run it"'
+Write-Host "  or the HTTP API on http://127.0.0.1:$(if ($envMap['API_PORT']) { $envMap['API_PORT'] } else { '3000' })  (see docs/files.md)"

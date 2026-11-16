@@ -81,7 +81,16 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
 ### Docker Desktop
 
 - **macOS:** chạy `./bootstrap.sh` và `./agent` ngay trong Terminal. Các script tương thích với bash 3.2 và các lệnh BSD có sẵn trên macOS.
-- **Windows:** chạy trong shell **WSL2** (ví dụ Ubuntu). Bật *Settings → Resources → WSL integration* cho distro đó và clone repo vào filesystem của WSL (`~/...`), không clone vào `C:\`.
+- **Windows (PowerShell / cmd):** chạy `bootstrap.bat`. Có thể double-click file này, hoặc gõ `.\bootstrap.bat` trong thư mục repo. File `.bat` gọi `bootstrap.ps1` với `-ExecutionPolicy Bypass`, nên không cần sửa execution policy. Yêu cầu Docker Desktop đang chạy ở chế độ *Linux containers*.
+  ```powershell
+  git clone https://github.com/ToQuyThanh/tqt-safety-agent.git; cd tqt-safety-agent
+  .\bootstrap.bat          # lần đầu sẽ tạo .env rồi dừng lại
+  notepad .env             # điền GEMINI_API_KEY
+  .\bootstrap.bat
+  docker compose exec -T orchestrator python /app/orchestrator.py run "Create hello.py printing hi, run it"
+  ```
+  Bootstrap tự chuẩn hoá `.env` (bỏ BOM, đổi CRLF thành LF) nếu bạn sửa file bằng Notepad. `.gitattributes` giữ đúng kiểu xuống dòng cho các file khi clone trên Windows.
+- **Windows (WSL2):** cũng có thể chạy `./bootstrap.sh` và `./agent` trong shell WSL2. Khi đó bật *Settings → Resources → WSL integration* cho distro và clone repo vào `~/` của WSL.
 - `DOCKER_GID` và `GATEWAY_UID` do bootstrap **tự xác định**: nó đọc quyền của `docker.sock` từ bên trong một container, vì trên Docker Desktop socket nằm trong VM chứ không phải trên host. Nếu socket không cho group ghi, gateway sẽ chạy bằng root trong container của nó.
 - Phải bật chia sẻ thư mục repo (*Settings → Resources → File sharing*, mặc định đã chia sẻ `/Users`), vì `./results` là bind mount.
 - Sandbox supervisor gọi về gateway qua `127.0.0.1:${GATEWAY_PORT}` trong network namespace của VM. Nếu sandbox kẹt ở `Provisioning` hoặc báo lỗi kết nối gateway, xem log bằng `docker compose logs gateway` và báo lại để chỉnh `grpc_endpoint` trong `gateway/gateway.toml.tmpl`.

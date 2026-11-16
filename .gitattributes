@@ -1,0 +1,6 @@
+# Keep line endings stable when the repo is cloned on Windows (core.autocrlf=true):
+# shell scripts and container-side files must stay LF, cmd scripts must be CRLF.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
