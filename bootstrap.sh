@@ -6,10 +6,11 @@ cd "$(dirname "$0")"
 
 say() { printf '\n==> %s\n' "$*"; }
 
-[ -f .env ] || { cp .env.example .env; echo "Created .env - fill GEMINI_API_KEY, then rerun."; exit 1; }
+[ -f .env ] || { cp .env.example .env; echo "Created .env - fill GOOGLE_CLOUD_API_KEY (Vertex) or GEMINI_API_KEY, then rerun."; exit 1; }
 # shellcheck disable=SC1091
 set -a; . ./.env; set +a
-[ -n "${GEMINI_API_KEY:-}" ] || { echo "GEMINI_API_KEY is empty in .env"; exit 1; }
+[ -n "${GOOGLE_CLOUD_API_KEY:-}${GEMINI_API_KEY:-}" ] || {
+  echo "No LLM key in .env: set GOOGLE_CLOUD_API_KEY (Vertex, default) or GEMINI_API_KEY"; exit 1; }
 
 set_env() {  # set_env KEY VALUE -> upsert into .env (no sed -i: GNU/BSD differ)
   awk -v k="$1" -v v="$2" 'BEGIN{done=0} $0 ~ "^"k"=" {print k"="v; done=1; next} {print}
@@ -56,19 +57,40 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 
-say "Registering Gemini provider"
+say "Registering LLM providers (default: ${DEFAULT_PROVIDER:-vertex})"
 docker compose exec -T orchestrator python /app/orchestrator.py setup
 
-say "Verifying Gemini 4 model IDs for this key"
-resp=$(curl -sS -w '\n%{http_code}' -H "x-goog-api-key: $GEMINI_API_KEY" \
-  "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
-code=${resp##*$'\n'}
-if [ "$code" != "200" ]; then
-  echo "  Gemini API returned HTTP $code - check GEMINI_API_KEY in .env (then rerun ./bootstrap.sh)"
-  exit 1
+models="gemini-4-hydrogen gemini-4-argon gemini-4-carbon"
+if [ -n "${GOOGLE_CLOUD_API_KEY:-}" ]; then
+  say "Verifying Gemini 4 model IDs on Vertex AI (express mode)"
+  # Express mode has no model list for API keys; countTokens is free and 404s on unknown IDs.
+  # Same URL as pi uses: locations/global when GOOGLE_CLOUD_PROJECT is set.
+  vbase=https://aiplatform.googleapis.com/v1
+  [ -n "${GOOGLE_CLOUD_PROJECT:-}" ] && vbase="$vbase/projects/$GOOGLE_CLOUD_PROJECT/locations/global"
+  for m in $models; do
+    code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "x-goog-api-key: $GOOGLE_CLOUD_API_KEY" \
+      -H 'Content-Type: application/json' -d '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}' \
+      "$vbase/publishers/google/models/$m:countTokens") || code=000
+    case "$code" in
+      200)     echo "  OK   $m" ;;
+      401|403) echo "  Vertex AI returned HTTP $code - check GOOGLE_CLOUD_API_KEY (and that the Vertex AI API is enabled)"; exit 1 ;;
+      *)       echo "  MISS $m (HTTP $code)"
+               [ -n "${GOOGLE_CLOUD_PROJECT:-}" ] || echo "       (set GOOGLE_CLOUD_PROJECT in .env to use locations/global)" ;;
+    esac
+  done
 fi
-for m in gemini-4-hydrogen gemini-4-argon gemini-4-carbon; do
-  if grep -q "\"models/$m\"" <<<"$resp"; then echo "  OK   $m"; else echo "  MISS $m (not listed for this key)"; fi
-done
+if [ -n "${GEMINI_API_KEY:-}" ]; then
+  say "Verifying Gemini 4 model IDs on AI Studio"
+  resp=$(curl -sS -w '\n%{http_code}' -H "x-goog-api-key: $GEMINI_API_KEY" \
+    "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
+  code=${resp##*$'\n'}
+  if [ "$code" != "200" ]; then
+    echo "  Gemini API returned HTTP $code - check GEMINI_API_KEY in .env (then rerun ./bootstrap.sh)"
+    exit 1
+  fi
+  for m in $models; do
+    if grep -q "\"models/$m\"" <<<"$resp"; then echo "  OK   $m"; else echo "  MISS $m (not listed for this key)"; fi
+  done
+fi
 
 say "Done. Try:  ./agent run \"Create hello.py that prints hi, then run it\""

@@ -1,0 +1,28 @@
+# OpenShell provider profile for Vertex AI with an API key ("express mode").
+# The built-in google-vertex-ai profile expects ADC / service-account credentials;
+# this one takes a plain Vertex API key instead. As with AI Studio, the real key
+# stays in the gateway; sandboxes get a placeholder that the proxy swaps into
+# the x-goog-api-key header on the way out.
+# Express mode with an API key (no project/location) uses the global endpoint
+# aiplatform.googleapis.com (@google/genai: vertexai + apiKey, no project).
+id: vertex-express
+display_name: Vertex AI (API key)
+description: Gemini on Vertex AI (aiplatform.googleapis.com) with a Vertex API key
+category: inference
+inference_capable: true
+credentials:
+  - name: api_key
+    description: Vertex AI API key (express mode)
+    env_vars: [GOOGLE_CLOUD_API_KEY]
+    required: true
+    auth_style: header
+    header_name: x-goog-api-key
+discovery:
+  credentials: [api_key]
+endpoints:
+  - host: aiplatform.googleapis.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+binaries: [/usr/local/bin/node, /usr/bin/curl]

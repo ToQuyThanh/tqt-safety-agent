@@ -6,7 +6,7 @@ Thư mục `harness/` chứa toàn bộ cấu hình của pi chạy trong sandbo
 harness/
 ├── _shared/                  # áp dụng cho MỌI profile (đẩy vào trước)
 │   ├── settings.json         # model/thinking mặc định, retry 429, compaction, project trust
-│   ├── models.json           # khai báo gemini-4-hydrogen / carbon cho provider google
+│   ├── models.json           # gemini-4-* cho provider google-vertex (mặc định) và google (AI Studio)
 │   ├── AGENTS.md             # context chung: môi trường sandbox, luật an toàn
 │   ├── extensions/guard.ts   # chặn lệnh nguy hiểm, chặn ghi ngoài workspace, che secret
 │   ├── skills/

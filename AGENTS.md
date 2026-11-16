@@ -10,11 +10,11 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 
 ## Nguyên tắc bắt buộc
 
-1. **Không bao giờ đưa secret vào sandbox.** `GEMINI_API_KEY` chỉ nằm ở `.env` → service `gateway`.
+1. **Không bao giờ đưa secret vào sandbox.** `GOOGLE_CLOUD_API_KEY` / `GEMINI_API_KEY` chỉ nằm ở `.env` → service `gateway`.
    Không hardcode key, không log key, không commit `.env`.
 2. **Policy mặc định là deny-all (`offline`).** Mọi thay đổi trong `policies/` mở thêm quyền (FS ghi, host mạng,
    binary) phải có comment giải thích lý do. Không dùng wildcard host (`*`) trừ khi được yêu cầu rõ.
-3. **Không mở egress trực tiếp tới `generativelanguage.googleapis.com` từ sandbox**; LLM call đi qua
+3. **Không mở egress trực tiếp tới `aiplatform.googleapis.com` / `generativelanguage.googleapis.com` từ sandbox**; LLM call đi qua
    inference routing của gateway.
 4. **Pin version** cho mọi image và dependency (OpenShell, pi, base image, postgres). Không dùng `latest`.
 5. **Không bịa** tên image, flag CLI, field policy hay model ID. Nếu chưa chắc, kiểm tra docs/`--help`
@@ -39,6 +39,9 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 
 - Mặc định ở mọi nơi là `gemini-4-hydrogen` (`DEFAULT_MODEL`). Profile không đặt `model` riêng.
   Argon và Carbon chỉ dùng khi người dùng chỉ định rõ `--model`.
+- Provider mặc định là Vertex AI bằng API key (`DEFAULT_PROVIDER=vertex`, `GOOGLE_CLOUD_API_KEY`);
+  AI Studio (`GEMINI_API_KEY`) chỉ dùng khi chỉ định `--provider aistudio`. Bảng `PROVIDERS` trong
+  `orchestrator.py` là nguồn duy nhất ánh xạ provider → OpenShell provider / env key / pi provider.
 - Code chọn model phải đọc từ config/env, không hardcode rải rác.
 - Xử lý 429 bằng retry + exponential backoff; giới hạn số sandbox song song.
 

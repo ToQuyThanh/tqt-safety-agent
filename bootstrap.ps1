@@ -47,7 +47,7 @@ function Set-DotEnv([string]$Key, [string]$Value) {
 if (-not (Test-Path -LiteralPath '.env')) {
     $example = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '.env.example')) -replace "`r`n", "`n"
     [IO.File]::WriteAllText((Join-Path $PSScriptRoot '.env'), $example, $Utf8NoBom)
-    Write-Host 'Created .env - fill GEMINI_API_KEY (notepad .env), then rerun bootstrap.bat.'
+    Write-Host 'Created .env - fill GOOGLE_CLOUD_API_KEY (Vertex) or GEMINI_API_KEY (notepad .env), then rerun bootstrap.bat.'
     exit 1
 }
 # Normalise an .env edited in Notepad (CRLF / BOM) so compose parses it cleanly.
@@ -56,7 +56,9 @@ $clean = $raw.TrimStart([char]0xFEFF) -replace "`r`n", "`n"
 if ($clean -ne $raw) { [IO.File]::WriteAllText((Join-Path $PSScriptRoot '.env'), $clean, $Utf8NoBom) }
 
 $envMap = Read-DotEnv
-if (-not $envMap['GEMINI_API_KEY']) { Fail 'GEMINI_API_KEY is empty in .env' }
+if (-not ($envMap['GOOGLE_CLOUD_API_KEY'] -or $envMap['GEMINI_API_KEY'])) {
+    Fail 'No LLM key in .env: set GOOGLE_CLOUD_API_KEY (Vertex, default) or GEMINI_API_KEY'
+}
 $gatewayPort = if ($envMap['GATEWAY_PORT']) { $envMap['GATEWAY_PORT'] } else { '8080' }
 
 # ---------------------------------------------------------------- checks
@@ -109,22 +111,49 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 if (-not $ready) { Fail 'Gateway did not become ready. Check: docker compose logs gateway --tail 50' }
 
-Say 'Registering Gemini provider'
+$defaultProvider = if ($envMap['DEFAULT_PROVIDER']) { $envMap['DEFAULT_PROVIDER'] } else { 'vertex' }
+Say "Registering LLM providers (default: $defaultProvider)"
 Invoke-Native docker @('compose', 'exec', '-T', 'orchestrator', 'python', '/app/orchestrator.py', 'setup')
 
-# ---------------------------------------------------------------- verify key
-Say 'Verifying Gemini 4 model IDs for this key'
-try {
-    $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 `
-        -Uri 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000' `
-        -Headers @{ 'x-goog-api-key' = $envMap['GEMINI_API_KEY'] }
-} catch {
-    $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 'n/a' }
-    Fail "Gemini API returned HTTP $code - check GEMINI_API_KEY in .env, then rerun bootstrap.bat"
+# ---------------------------------------------------------------- verify keys
+$models = 'gemini-4-hydrogen', 'gemini-4-argon', 'gemini-4-carbon'
+if ($envMap['GOOGLE_CLOUD_API_KEY']) {
+    Say 'Verifying Gemini 4 model IDs on Vertex AI (express mode)'
+    # Express mode has no model list for API keys; countTokens is free and 404s on unknown IDs.
+    $body = '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}'
+    # Same URL as pi uses: locations/global when GOOGLE_CLOUD_PROJECT is set.
+    $vbase = 'https://aiplatform.googleapis.com/v1'
+    if ($envMap['GOOGLE_CLOUD_PROJECT']) { $vbase += "/projects/$($envMap['GOOGLE_CLOUD_PROJECT'])/locations/global" }
+    foreach ($m in $models) {
+        try {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Method Post -Body $body `
+                -ContentType 'application/json' `
+                -Uri "$vbase/publishers/google/models/${m}:countTokens" `
+                -Headers @{ 'x-goog-api-key' = $envMap['GOOGLE_CLOUD_API_KEY'] } | Out-Null
+            Write-Host "  OK   $m" -ForegroundColor Green
+        } catch {
+            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 'n/a' }
+            if ($code -eq 401 -or $code -eq 403) {
+                Fail "Vertex AI returned HTTP $code - check GOOGLE_CLOUD_API_KEY (and that the Vertex AI API is enabled)"
+            }
+            Write-Host "  MISS $m (HTTP $code)" -ForegroundColor Yellow
+        }
+    }
 }
-foreach ($m in 'gemini-4-hydrogen', 'gemini-4-argon', 'gemini-4-carbon') {
-    if ($resp.Content -match "`"models/$m`"") { Write-Host "  OK   $m" -ForegroundColor Green }
-    else { Write-Host "  MISS $m (not listed for this key)" -ForegroundColor Yellow }
+if ($envMap['GEMINI_API_KEY']) {
+    Say 'Verifying Gemini 4 model IDs on AI Studio'
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 `
+            -Uri 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000' `
+            -Headers @{ 'x-goog-api-key' = $envMap['GEMINI_API_KEY'] }
+    } catch {
+        $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 'n/a' }
+        Fail "Gemini API returned HTTP $code - check GEMINI_API_KEY in .env, then rerun bootstrap.bat"
+    }
+    foreach ($m in $models) {
+        if ($resp.Content -match "`"models/$m`"") { Write-Host "  OK   $m" -ForegroundColor Green }
+        else { Write-Host "  MISS $m (not listed for this key)" -ForegroundColor Yellow }
+    }
 }
 
 Say 'Done. Try:'

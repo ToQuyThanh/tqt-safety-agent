@@ -2,9 +2,9 @@
 
 Usage:
   orchestrator.py serve        HTTP API on :3000 (see docs/api.md)
-  orchestrator.py setup        register gateway + Gemini provider
-  orchestrator.py config       print available profiles / policies / models
-  orchestrator.py run "<prompt>" [--profile P] [--policy P] [--model M]
+  orchestrator.py setup        register gateway + LLM providers (keys present in env)
+  orchestrator.py config       print available profiles / policies / providers / models
+  orchestrator.py run "<prompt>" [--profile P] [--policy P] [--provider P] [--model M]
                   [--thinking L] [--repo URL] [--input-tar -|FILE]
   orchestrator.py chat ["<first prompt>"] [same options; --input-tar FILE]
                   interactive pi TUI in a sandbox (needs a TTY)
@@ -32,8 +32,23 @@ SANDBOX_IMAGE = os.environ.get("SANDBOX_IMAGE", "tqt-sandbox:0.2.0")
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 POLICY_DIR = Path(os.environ.get("POLICY_DIR", "/app/policies"))
 HARNESS_DIR = Path(os.environ.get("HARNESS_DIR", "/app/harness"))
-PROVIDER_PROFILE = os.environ.get("PROVIDER_PROFILE", "/app/providers/gemini-aistudio.yaml")
-PROVIDER_NAME = "gemini"
+PROVIDER_DIR = Path(os.environ.get("PROVIDER_DIR", "/app/providers"))
+# LLM backends. key: name used by --provider / DEFAULT_PROVIDER.
+#   profile   = providers/<profile>.yaml (OpenShell provider type of the same id)
+#   openshell = provider instance registered in the gateway (holds the real key)
+#   env       = credential env var (real value only in the orchestrator/gateway)
+#   pi        = pi provider id (harness/_shared/models.json)
+PROVIDERS = {
+    "vertex":   {"profile": "vertex-express",  "openshell": "vertex",
+                 "env": "GOOGLE_CLOUD_API_KEY", "pi": "google-vertex"},
+    "aistudio": {"profile": "gemini-aistudio", "openshell": "gemini",
+                 "env": "GEMINI_API_KEY", "pi": "google"},
+}
+DEFAULT_PROVIDER = os.environ.get("DEFAULT_PROVIDER", "vertex")
+# Vertex express routes project-less calls to the project's default region, where
+# Gemini 4 may be missing; with a project set, calls target locations/global
+# (same host, so policies need no change).
+VERTEX_PROJECT = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
 DEFAULT_PROFILE = os.environ.get("DEFAULT_PROFILE", "default")
 DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "gemini-4-hydrogen")
 ALLOWED_MODELS = {"gemini-4-hydrogen", "gemini-4-argon", "gemini-4-carbon"}
@@ -72,20 +87,33 @@ def ensure_gateway() -> None:
 
 
 def setup() -> None:
+    """Register every provider whose key is set in .env; skip the others."""
     ensure_gateway()
     sh("openshell", "status")
-    sh("openshell", "provider", "profile", "lint", "-f", PROVIDER_PROFILE)
-    sh("openshell", "provider", "profile", "import", "-f", PROVIDER_PROFILE, "--global",
-       check=False, capture_output=True)  # fails harmlessly when already imported
-    if not os.environ.get("GEMINI_API_KEY"):
-        sys.exit("GEMINI_API_KEY is empty; set it in .env")
-    # Reads $GEMINI_API_KEY from this process env; the value never leaves the gateway.
-    existing = sh("openshell", "provider", "get", PROVIDER_NAME, check=False, capture_output=True)
-    if existing.returncode != 0:
-        sh("openshell", "provider", "create", "--name", PROVIDER_NAME,
-           "--type", "gemini-aistudio", "--credential", "GEMINI_API_KEY")
-    else:  # keep the gateway in sync when the key in .env changes
-        sh("openshell", "provider", "update", PROVIDER_NAME, "--credential", "GEMINI_API_KEY")
+    if DEFAULT_PROVIDER not in PROVIDERS:
+        sys.exit(f"DEFAULT_PROVIDER must be one of {sorted(PROVIDERS)}")
+    registered = []
+    for name, p in PROVIDERS.items():
+        profile = str(PROVIDER_DIR / f"{p['profile']}.yaml")
+        sh("openshell", "provider", "profile", "lint", "-f", profile)
+        sh("openshell", "provider", "profile", "import", "-f", profile, "--global",
+           check=False, capture_output=True)  # fails harmlessly when already imported
+        if not os.environ.get(p["env"]):
+            print(f"skip provider {name}: {p['env']} is empty", file=sys.stderr)
+            continue
+        # Reads the key from this process env; the value never leaves the gateway.
+        existing = sh("openshell", "provider", "get", p["openshell"], check=False, capture_output=True)
+        if existing.returncode != 0:
+            sh("openshell", "provider", "create", "--name", p["openshell"],
+               "--type", p["profile"], "--credential", p["env"])
+        else:  # keep the gateway in sync when the key in .env changes
+            sh("openshell", "provider", "update", p["openshell"], "--credential", p["env"])
+        registered.append(name)
+    if not registered:
+        sys.exit("no LLM key set; fill GOOGLE_CLOUD_API_KEY (Vertex) or GEMINI_API_KEY in .env")
+    if DEFAULT_PROVIDER not in registered:
+        print(f"warning: DEFAULT_PROVIDER={DEFAULT_PROVIDER} has no key; tasks must pass "
+              f"--provider {registered[0]}", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- config
@@ -110,20 +138,26 @@ def load_profile(name: str) -> dict:
 
 
 def resolve_options(profile: str | None, policy: str | None, model: str | None,
-                    thinking: str | None) -> dict:
+                    thinking: str | None, provider: str | None = None) -> dict:
     """Request value > profile.json > env default."""
     profile = profile or DEFAULT_PROFILE
     prof = load_profile(profile)
     policy = policy or prof.get("policy") or "offline"
+    provider = provider or prof.get("provider") or DEFAULT_PROVIDER
     model = model or prof.get("model") or DEFAULT_MODEL
     thinking = thinking or prof.get("thinking")
     if policy not in list_policies():
         raise TaskError(f"unknown policy {policy!r}; available: {list_policies()}")
+    if provider not in PROVIDERS:
+        raise TaskError(f"provider must be one of {sorted(PROVIDERS)}")
+    if not os.environ.get(PROVIDERS[provider]["env"]):
+        raise TaskError(f"provider {provider!r} has no key ({PROVIDERS[provider]['env']} empty in .env)")
     if model not in ALLOWED_MODELS:
         raise TaskError(f"model must be one of {sorted(ALLOWED_MODELS)}")
     if thinking is not None and thinking not in THINKING_LEVELS:
         raise TaskError(f"thinking must be one of {sorted(THINKING_LEVELS)}")
-    return {"profile": profile, "policy": policy, "model": model, "thinking": thinking}
+    return {"profile": profile, "policy": policy, "provider": provider, "model": model,
+            "thinking": thinking}
 
 
 # --------------------------------------------------------------------------- files
@@ -237,16 +271,33 @@ def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None) -> 
         sh("git", "clone", "--depth", "1", repo, str(work / "repo"))
     sh("openshell", "sandbox", "create", "--name", name, "--from", SANDBOX_IMAGE,
        "--policy", str(POLICY_DIR / f"{opts['policy']}.yaml"),
-       "--provider", PROVIDER_NAME, "--detach", "--", "sleep", "infinity")
+       "--provider", PROVIDERS[opts["provider"]]["openshell"], "--detach", "--", "sleep", "infinity")
     # Harness: shared config first, then the profile overlay (same name wins).
     push_dir(name, HARNESS_DIR / "_shared", SANDBOX_AGENT_DIR)
     push_dir(name, HARNESS_DIR / opts["profile"], SANDBOX_AGENT_DIR, exclude=("profile.json",))
+    if opts["provider"] == "vertex" and VERTEX_PROJECT:
+        push_vertex_models(name, opts["profile"])
     if any(work.iterdir()):
         push_dir(name, work)
 
 
+def push_vertex_models(name: str, profile: str) -> None:
+    """pi does not expand $VARS in baseUrl, so write the project-scoped Vertex URL
+    into the sandbox's models.json (profile overlay wins over _shared, as in push)."""
+    src = HARNESS_DIR / profile / "models.json"
+    if not src.exists():
+        src = HARNESS_DIR / "_shared" / "models.json"
+    if not re.match(r"^[a-z0-9-]{4,40}$", VERTEX_PROJECT):
+        raise TaskError("GOOGLE_CLOUD_PROJECT must be a project id or number")
+    models = json.loads(src.read_text())
+    models["providers"]["google-vertex"]["baseUrl"] = (
+        f"https://aiplatform.googleapis.com/v1/projects/{VERTEX_PROJECT}/locations/global")
+    sh("openshell", "sandbox", "exec", "-n", name, "--no-tty", "--",
+       "sh", "-c", f'cat > "{SANDBOX_AGENT_DIR}/models.json"', input=json.dumps(models, indent=2))
+
+
 def pi_args(opts: dict) -> list[str]:
-    args = ["pi", "--provider", "google", "--model", opts["model"]]
+    args = ["pi", "--provider", PROVIDERS[opts["provider"]]["pi"], "--model", opts["model"]]
     if opts.get("thinking"):
         args += ["--thinking", opts["thinking"]]
     return args
@@ -293,7 +344,7 @@ def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "
     write_status(task_dir, status)
     try:
         print(f"Preparing sandbox (profile={opts['profile']} policy={opts['policy']} "
-              f"model={opts['model']})...", file=sys.stderr)
+              f"provider={opts['provider']} model={opts['model']})...", file=sys.stderr)
         prepare_sandbox(name, task_dir, opts, repo)
         pi = pi_args(opts) + ["--session-dir", SANDBOX_SESSION_DIR]
         if prompt:
@@ -349,7 +400,10 @@ def write_status(task_dir: Path, status: dict) -> None:
 
 def config() -> dict:
     return {"profiles": list_profiles(), "policies": list_policies(),
-            "models": sorted(ALLOWED_MODELS), "default_profile": DEFAULT_PROFILE,
+            "providers": {n: {"configured": bool(os.environ.get(p["env"]))} for n, p in PROVIDERS.items()},
+            "default_provider": DEFAULT_PROVIDER,
+            "models": sorted(ALLOWED_MODELS), "default_model": DEFAULT_MODEL,
+            "default_profile": DEFAULT_PROFILE,
             "max_upload_mb": MAX_UPLOAD_BYTES // 2**20}
 
 
@@ -376,7 +430,8 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/tasks":
                 body = json.loads(self.rfile.read(length) or b"{}")
                 opts = resolve_options(body.get("profile"), body.get("policy"),
-                                       body.get("model"), body.get("thinking"))
+                                       body.get("model"), body.get("thinking"),
+                                       body.get("provider"))
                 task_id = new_task(body.get("prompt", ""), opts, body.get("repo"), body.get("upload_id"))
                 threading.Thread(target=run_task, args=(task_id, body["prompt"], opts, body.get("repo")),
                                  daemon=True).start()
@@ -432,6 +487,7 @@ def main() -> None:
         r.add_argument("prompt", nargs="?" if cmd_name == "chat" else None, default="")
         r.add_argument("--profile")
         r.add_argument("--policy")
+        r.add_argument("--provider", help=f"LLM backend: {' | '.join(PROVIDERS)} (default {DEFAULT_PROVIDER})")
         r.add_argument("--model")
         r.add_argument("--thinking")
         r.add_argument("--repo")
@@ -445,7 +501,7 @@ def main() -> None:
         print(json.dumps(config(), indent=2, ensure_ascii=False))
     elif a.cmd in ("run", "chat"):
         try:
-            opts = resolve_options(a.profile, a.policy, a.model, a.thinking)
+            opts = resolve_options(a.profile, a.policy, a.model, a.thinking, a.provider)
             upload_id = None
             if a.input_tar:
                 if a.input_tar == "-" and a.cmd == "chat":
@@ -465,7 +521,7 @@ def main() -> None:
                   f"session: results/tasks/{task_id}/session/", file=sys.stderr)
             sys.exit(0 if st["status"] == "done" else 1)
         print(f"task {task_id}: profile={opts['profile']} policy={opts['policy']} "
-              f"model={opts['model']}", file=sys.stderr)
+              f"provider={opts['provider']} model={opts['model']}", file=sys.stderr)
         st = run_task(task_id, a.prompt, opts, a.repo)
         print(json.dumps(st, indent=2, ensure_ascii=False))
         sys.exit(0 if st["status"] == "done" else 1)

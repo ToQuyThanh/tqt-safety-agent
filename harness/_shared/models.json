@@ -1,6 +1,14 @@
 {
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
+    "google-vertex": {
+      "baseUrl": "https://aiplatform.googleapis.com",
+      "apiKey": "$GOOGLE_CLOUD_API_KEY",
+      "models": [
+        { "id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen (Vertex)", "api": "google-vertex", "reasoning": true, "input": ["text", "image"] },
+        { "id": "gemini-4-carbon",   "name": "Gemini 4 Carbon (Vertex)",   "api": "google-vertex", "reasoning": true, "input": ["text", "image"] }
+      ]
+    },
     "google": {
       "apiKey": "$GEMINI_API_KEY",
       "models": [

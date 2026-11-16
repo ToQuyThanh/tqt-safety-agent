@@ -1,12 +1,15 @@
 {
-  "defaultProvider": "google",
+  "defaultProvider": "google-vertex",
   "defaultThinkingLevel": "medium",
   "modelThinkingLevels": {
     "google/gemini-4-hydrogen": "low",
     "google/gemini-4-argon": "medium",
-    "google/gemini-4-carbon": "high"
+    "google/gemini-4-carbon": "high",
+    "google-vertex/gemini-4-hydrogen": "low",
+    "google-vertex/gemini-4-argon": "medium",
+    "google-vertex/gemini-4-carbon": "high"
   },
-  "enabledModels": ["google/gemini-4-*"],
+  "enabledModels": ["google-vertex/gemini-4-*", "google/gemini-4-*"],
 
   "defaultProjectTrust": "never",
 

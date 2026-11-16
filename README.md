@@ -7,7 +7,7 @@ Hệ thống chạy coding/safety agent trong **sandbox cô lập**:
 - **Google AI Studio / Gemini 4**: `gemini-4-hydrogen`, `gemini-4-argon`, `gemini-4-carbon`.
 - Cả cụm chạy bằng **một `docker compose`** trên VPS Linux, không phụ thuộc máy cá nhân.
 
-> Trạng thái: **chạy được** (đã test end-to-end với OpenShell 0.1.8, pi 1.5.2, Gemini 4 qua AI Studio).
+> Trạng thái: **chạy được** (đã test end-to-end với OpenShell 0.1.8, pi 1.5.2, Gemini 4 qua AI Studio). LLM mặc định đi qua **Vertex AI bằng API key** (express mode); AI Studio vẫn dùng được với `--provider aistudio`.
 
 ## Kiến trúc
 
@@ -15,23 +15,24 @@ Hệ thống chạy coding/safety agent trong **sandbox cô lập**:
 docker compose (máy Linux có Docker Engine >= 28)
 ├── gateway-init / gateway-pki   one-shot: quyền volume + khoá ký JWT cho sandbox
 ├── gateway        OpenShell 0.1.8, Docker driver (dùng /var/run/docker.sock)
-│                  - provider "gemini": giữ GEMINI_API_KEY thật
+│                  - provider "vertex": giữ GOOGLE_CLOUD_API_KEY thật (mặc định)
+│                  - provider "gemini": giữ GEMINI_API_KEY thật (AI Studio, tuỳ chọn)
 │                  - cấp sandbox, áp policy, proxy egress
 ├── orchestrator   Python stdlib: HTTP API :3000 + CLI, gọi openshell CLI
 └── ./results      kết quả từng task (bind mount, thuộc user của bạn)
        │
        └── sandbox (gateway tạo động qua Docker, 1 task = 1 sandbox, xoá sau khi xong)
             ├── pi --mode json (uid 1500, chỉ ghi được /sandbox và /tmp)
-            ├── GEMINI_API_KEY trong sandbox chỉ là placeholder "openshell:..."
+            ├── key trong sandbox chỉ là placeholder "openshell:..."
             │   proxy thay bằng key thật ở header x-goog-api-key khi ra ngoài
-            └── mọi egress khác bị chặn (chỉ generativelanguage.googleapis.com, từ node)
+            └── mọi egress khác bị chặn (chỉ aiplatform / generativelanguage.googleapis.com, từ node)
 ```
 
 ### Luồng 1 task
 
-1. Chọn `profile` (harness), `policy` và `model`. Thứ tự ưu tiên: tham số của request, rồi `profile.json`, rồi `.env`.
+1. Chọn `profile` (harness), `policy`, `provider` và `model`. Thứ tự ưu tiên: tham số của request, rồi `profile.json`, rồi `.env`.
 2. Stage đầu vào vào `results/tasks/<id>/work/`: file upload, `--workspace`, `--input`, hoặc `--repo` (orchestrator tự clone).
-3. `openshell sandbox create --from tqt-sandbox:0.2.0 --policy policies/<policy>.yaml --provider gemini --detach`.
+3. `openshell sandbox create --from tqt-sandbox:0.2.0 --policy policies/<policy>.yaml --provider <vertex|gemini> --detach` (chỉ gắn provider của task).
 4. Đẩy `harness/_shared` + `harness/<profile>` vào `/sandbox/.pi/agent`, và workspace vào `/sandbox/work` (stream `tar` qua `sandbox exec`).
 5. `pi --mode json --no-session --model <model> "<prompt>"`, event lưu vào `events.jsonl`.
 6. Kéo `/sandbox/work` về `results/tasks/<id>/output/`, rồi xoá sandbox.
@@ -47,12 +48,31 @@ docker compose (máy Linux có Docker Engine >= 28)
 Model được chọn theo thứ tự: `--model` của request, rồi `model` trong `harness/<profile>/profile.json` (hiện không profile nào đặt), rồi `DEFAULT_MODEL` trong `.env` (= hydrogen).
 Chỉ nâng model khi có bằng chứng (task fail, check đỏ).
 
+### Chọn provider (backend LLM)
+
+| `--provider` | Key trong `.env` | Endpoint | Ghi chú |
+|---|---|---|---|
+| `vertex` | `GOOGLE_CLOUD_API_KEY` | `aiplatform.googleapis.com` | **Mặc định** (`DEFAULT_PROVIDER=vertex`). Vertex AI API key (express mode), không cần project/ADC |
+| `aistudio` | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` | Google AI Studio |
+
+Điền ít nhất một key. `./bootstrap.sh` đăng ký provider nào có key và kiểm tra 3 model ID trên từng provider.
+Với Vertex, nên đặt thêm `GOOGLE_CLOUD_PROJECT` (project id hoặc project number của key). Khi có biến này, request đi tới
+`projects/<project>/locations/global`, là nơi có Gemini 4. Nếu không đặt, Vertex tự chọn region mặc định của project
+(ví dụ `asia-southeast1`), và ở đó `gemini-4-hydrogen` / `gemini-4-carbon` trả 404. Host vẫn là `aiplatform.googleapis.com`, nên policy giữ nguyên.
+Thứ tự chọn: `--provider` của request, rồi `provider` trong `profile.json` (hiện không profile nào đặt), rồi `DEFAULT_PROVIDER`.
+Nếu provider được chọn không có key, task bị từ chối ngay với lỗi rõ ràng.
+
+```bash
+./agent run "Create hello.py printing hi, run it"                      # Vertex (mặc định)
+./agent run "Create hello.py printing hi, run it" --provider aistudio  # AI Studio
+```
+
 ## Cấu trúc repo
 
 ```
 tqt-safety-agent/
 ├── docker-compose.yml
-├── .env.example                 # GEMINI_API_KEY, model mặc định, port, giới hạn
+├── .env.example                 # GOOGLE_CLOUD_API_KEY / GEMINI_API_KEY, provider + model mặc định, port
 ├── bootstrap.sh                 # setup 1 lần (idempotent)
 ├── agent                        # CLI wrapper
 ├── gateway/gateway.toml.tmpl    # config gateway (render ra gateway.toml)
@@ -60,7 +80,7 @@ tqt-safety-agent/
 ├── sandbox-image/               # node 22 + pi + git/python3/pip/ripgrep/jq/make
 ├── policies/                    # 6 template: offline, node, python, git-readonly, full-dev, web-research
 ├── harness/                     # cấu hình pi: _shared/ + profile (default, security-review)
-├── providers/gemini-aistudio.yaml
+├── providers/                   # vertex-express.yaml (mặc định), gemini-aistudio.yaml
 ├── docs/                        # files.md, policies.md, harness.md
 └── results/                     # uploads + output task (gitignored)
 ```
@@ -71,7 +91,7 @@ Yêu cầu: **Docker Engine >= 28** trên Linux (user thuộc group `docker`), h
 
 ```bash
 git clone <repo> tqt-safety-agent && cd tqt-safety-agent
-cp .env.example .env        # điền GEMINI_API_KEY
+cp .env.example .env        # điền GOOGLE_CLOUD_API_KEY (Vertex) và/hoặc GEMINI_API_KEY
 ./bootstrap.sh              # build image, khởi động, đăng ký key, kiểm tra 3 model
 ```
 
@@ -85,7 +105,7 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
   ```powershell
   git clone https://github.com/ToQuyThanh/tqt-safety-agent.git; cd tqt-safety-agent
   .\bootstrap.bat          # lần đầu sẽ tạo .env rồi dừng lại
-  notepad .env             # điền GEMINI_API_KEY
+  notepad .env             # điền GOOGLE_CLOUD_API_KEY (Vertex) và/hoặc GEMINI_API_KEY
   .\bootstrap.bat
   .\agent.bat run "Create hello.py printing hi, run it"
   .\agent.bat run "Chạy test và sửa lỗi" --workspace C:\code\myapp --policy python
@@ -116,7 +136,7 @@ HTTP API (`127.0.0.1:3000`; từ máy khác dùng `ssh -L 3000:127.0.0.1:3000 us
 |---|---|---|
 | `GET` | `/config` | Danh sách profile, policy, model |
 | `POST` | `/uploads` | Body là tar/tar.gz, hoặc raw file kèm `?filename=`. Trả về `upload_id` |
-| `POST` | `/tasks` | `{"prompt", "profile"?, "policy"?, "model"?, "thinking"?, "upload_id"?, "repo"?}` |
+| `POST` | `/tasks` | `{"prompt", "profile"?, "policy"?, "provider"?, "model"?, "thinking"?, "upload_id"?, "repo"?}` |
 | `GET` | `/tasks/<id>` | `status.json` |
 | `GET` | `/tasks/<id>/events` | Event JSONL của pi |
 | `GET` | `/tasks/<id>/output.tar.gz` | Workspace sau khi task chạy xong |
@@ -130,7 +150,7 @@ Hướng dẫn chi tiết:
 
 - 1 task = 1 sandbox, huỷ sau khi xong; không dùng chung giữa task/user.
 - Policy network **deny-all** mặc định; mở theo task (host + binary + L7 nếu cần).
-- Không mở `generativelanguage.googleapis.com` trực tiếp từ sandbox.
+- Không mở `aiplatform.googleapis.com` / `generativelanguage.googleapis.com` cho binary nào khác ngoài `node`; key thật chỉ nằm ở gateway.
 - Gateway/orchestrator chỉ bind `127.0.0.1`; truy cập qua SSH tunnel hoặc Tailscale.
 - Container gateway là `privileged` → coi VPS là máy chuyên dụng cho hệ thống này.
 - Pi extensions (chặn lệnh nguy hiểm) chỉ là lớp phụ; ranh giới thật là OpenShell.

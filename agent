@@ -6,12 +6,13 @@
 #       --input PATH        copy a file or dir into the workspace (repeatable)
 #       --profile NAME      harness profile (harness/<NAME>), default: default
 #       --policy NAME       sandbox policy (policies/<NAME>.yaml), default: from profile
+#       --provider NAME     vertex (default) | aistudio
 #       --model ID          gemini-4-hydrogen | gemini-4-argon | gemini-4-carbon
 #       --thinking LEVEL    off | minimal | low | medium | high
 #       --repo URL          https git repo cloned into workspace/repo
 #   ./agent chat ["<first prompt>"] [options]   interactive pi TUI in a sandbox (same options)
 #   ./agent status <task-id>               print status.json
-#   ./agent config                         list profiles, policies, models
+#   ./agent config                         list profiles, policies, providers, models
 #   ./agent logs <task-id>                 pi event stream (JSONL)
 #   ./agent shell                          shell in the orchestrator container
 #
@@ -64,5 +65,5 @@ case "$cmd" in
       tar -cf "results/.incoming/$tarname" "${tar_args[@]}"
       tty_orch chat ${pass[@]+"${pass[@]}"} --input-tar "/data/.incoming/$tarname"
     fi ;;
-  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
 esac

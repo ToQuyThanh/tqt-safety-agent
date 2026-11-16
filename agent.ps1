@@ -5,12 +5,13 @@
 #       --input PATH        copy a file or dir into the workspace (repeatable)
 #       --profile NAME      harness profile (harness\<NAME>), default: default
 #       --policy NAME       sandbox policy (policies\<NAME>.yaml), default: from profile
+#       --provider NAME     vertex (default) | aistudio
 #       --model ID          gemini-4-hydrogen | gemini-4-argon | gemini-4-carbon
 #       --thinking LEVEL    off | minimal | low | medium | high
 #       --repo URL          https git repo cloned into workspace/repo
 #   .\agent.bat chat ["<first prompt>"] [options]  interactive pi TUI in a sandbox
 #   .\agent.bat status <task-id>             print status.json
-#   .\agent.bat config                       list profiles, policies, models
+#   .\agent.bat config                       list profiles, policies, providers, models
 #   .\agent.bat logs <task-id>               pi event stream (JSONL)
 #   .\agent.bat shell                        shell in the orchestrator container
 #
@@ -23,7 +24,7 @@ Set-Location -LiteralPath $PSScriptRoot
 function Fail([string]$msg) { [Console]::Error.WriteLine("agent: $msg"); exit 2 }
 
 function Show-Usage {
-    Get-Content -LiteralPath $PSCommandPath -TotalCount 16 | Select-Object -Skip 1 |
+    Get-Content -LiteralPath $PSCommandPath -TotalCount 17 | Select-Object -Skip 1 |
         ForEach-Object { $_ -replace '^# ?', '' }
 }
 

@@ -29,3 +29,15 @@ network_policies:
         access: read-write
     binaries:
       - path: /usr/local/bin/node
+
+  # LLM: Vertex AI, API-key (express) mode; the default provider. Key injected by
+  # the gateway provider (x-goog-api-key). Only pi (node) may reach it.
+  vertex_api:
+    endpoints:
+      - host: aiplatform.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/local/bin/node
