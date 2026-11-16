@@ -6,6 +6,8 @@ Usage:
   orchestrator.py config       print available profiles / policies / models
   orchestrator.py run "<prompt>" [--profile P] [--policy P] [--model M]
                   [--thinking L] [--repo URL] [--input-tar -|FILE]
+  orchestrator.py chat ["<first prompt>"] [same options; --input-tar FILE]
+                  interactive pi TUI in a sandbox (needs a TTY)
 """
 from __future__ import annotations
 
@@ -42,6 +44,7 @@ SLOTS = threading.BoundedSemaphore(int(os.environ.get("MAX_PARALLEL_SANDBOXES", 
 
 SANDBOX_WORK = "/sandbox/work"
 SANDBOX_AGENT_DIR = "/sandbox/.pi/agent"
+SANDBOX_SESSION_DIR = "/sandbox/.pi/sessions"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")  # profile / policy names
 ID_RE = re.compile(r"^[a-f0-9]{12}$")                # task / upload ids
 # Image ENV is not propagated to `sandbox exec`, so pass pi's settings explicitly.
@@ -194,22 +197,23 @@ def push_dir(name: str, src: Path, dest: str = SANDBOX_WORK, exclude: tuple[str,
     tar.wait()
 
 
-def pull_dir(name: str, dest: Path) -> None:
-    """Copy /sandbox/work back out via a tar stream."""
+def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK) -> None:
+    """Copy a sandbox dir (default /sandbox/work) back out via a tar stream."""
     dest.mkdir(parents=True, exist_ok=True)
     # Skip bulky, regenerable dirs (dependencies, caches).
     excl = [f"--exclude={d}" for d in (".venv", "node_modules", "__pycache__", ".pytest_cache")]
     exp = subprocess.Popen(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--",
-                            "tar", "-C", SANDBOX_WORK, *excl, "-cf", "-", "."], stdout=subprocess.PIPE)
+                            "tar", "-C", src, *excl, "-cf", "-", "."], stdout=subprocess.PIPE)
     subprocess.run(["tar", "-C", str(dest), "--no-same-owner", "-xf", "-"], stdin=exp.stdout, check=False)
     exp.wait()
 
 
 # --------------------------------------------------------------------------- tasks
 
-def new_task(prompt: str, opts: dict, repo: str | None = None, upload_id: str | None = None) -> str:
+def new_task(prompt: str, opts: dict, repo: str | None = None, upload_id: str | None = None,
+             mode: str = "run") -> str:
     """Validate, create the task dir with inputs staged in work/, return task id."""
-    if not prompt.strip():
+    if mode == "run" and not prompt.strip():
         raise TaskError("prompt is empty")
     if repo and not re.match(r"^https://[\w.-]+/[\w./-]+$", repo):
         raise TaskError("repo must be an https:// git URL")
@@ -221,33 +225,43 @@ def new_task(prompt: str, opts: dict, repo: str | None = None, upload_id: str | 
     work.mkdir(parents=True)
     if upload_id:
         shutil.copytree(DATA_DIR / "uploads" / upload_id, work, dirs_exist_ok=True)
-    write_status(task_dir, {"id": task_id, "status": "queued", "prompt": prompt[:500],
+    write_status(task_dir, {"id": task_id, "mode": mode, "status": "queued", "prompt": prompt[:500],
                             "repo": repo, "upload_id": upload_id, **opts, "created": time.time()})
     return task_id
 
 
+def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None) -> None:
+    """Create the sandbox and push harness + workspace into it."""
+    work = task_dir / "work"
+    if repo:  # clone on the orchestrator side so the sandbox needs no GitHub egress
+        sh("git", "clone", "--depth", "1", repo, str(work / "repo"))
+    sh("openshell", "sandbox", "create", "--name", name, "--from", SANDBOX_IMAGE,
+       "--policy", str(POLICY_DIR / f"{opts['policy']}.yaml"),
+       "--provider", PROVIDER_NAME, "--detach", "--", "sleep", "infinity")
+    # Harness: shared config first, then the profile overlay (same name wins).
+    push_dir(name, HARNESS_DIR / "_shared", SANDBOX_AGENT_DIR)
+    push_dir(name, HARNESS_DIR / opts["profile"], SANDBOX_AGENT_DIR, exclude=("profile.json",))
+    if any(work.iterdir()):
+        push_dir(name, work)
+
+
+def pi_args(opts: dict) -> list[str]:
+    args = ["pi", "--provider", "google", "--model", opts["model"]]
+    if opts.get("thinking"):
+        args += ["--thinking", opts["thinking"]]
+    return args
+
+
 def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None) -> dict:
     task_dir = DATA_DIR / "tasks" / task_id
-    work = task_dir / "work"
     status = json.loads((task_dir / "status.json").read_text())
     name = f"task-{task_id}"
     with SLOTS:
         status.update(status="running", started=time.time())
         write_status(task_dir, status)
         try:
-            if repo:  # clone on the orchestrator side so the sandbox needs no GitHub egress
-                sh("git", "clone", "--depth", "1", repo, str(work / "repo"))
-            sh("openshell", "sandbox", "create", "--name", name, "--from", SANDBOX_IMAGE,
-               "--policy", str(POLICY_DIR / f"{opts['policy']}.yaml"),
-               "--provider", PROVIDER_NAME, "--detach", "--", "sleep", "infinity")
-            # Harness: shared config first, then the profile overlay (same name wins).
-            push_dir(name, HARNESS_DIR / "_shared", SANDBOX_AGENT_DIR)
-            push_dir(name, HARNESS_DIR / opts["profile"], SANDBOX_AGENT_DIR, exclude=("profile.json",))
-            if any(work.iterdir()):
-                push_dir(name, work)
-            pi = ["pi", "--mode", "json", "--no-session", "--provider", "google", "--model", opts["model"]]
-            if opts.get("thinking"):
-                pi += ["--thinking", opts["thinking"]]
+            prepare_sandbox(name, task_dir, opts, repo)
+            pi = pi_args(opts) + ["--mode", "json", "--no-session"]
             with open(task_dir / "events.jsonl", "w") as events, open(task_dir / "stderr.log", "w") as err:
                 proc = sh("openshell", "sandbox", "exec", "-n", name, "--workdir", SANDBOX_WORK,
                           "--timeout", str(TIMEOUT), *PI_ENV, "--", *pi, prompt,
@@ -262,6 +276,42 @@ def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None) -> 
             status.update(status="error", error=str(exc))
         finally:
             sh("openshell", "sandbox", "delete", name, check=False, capture_output=True)
+    status["finished"] = time.time()
+    write_status(task_dir, status)
+    return status
+
+
+def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "") -> dict:
+    """Interactive pi TUI inside the sandbox, attached to this process's terminal.
+    The session JSONL and the workspace are pulled back when pi exits."""
+    if not sys.stdin.isatty():
+        raise TaskError("chat needs a terminal (use `docker compose exec`, without -T)")
+    task_dir = DATA_DIR / "tasks" / task_id
+    status = json.loads((task_dir / "status.json").read_text())
+    name = f"chat-{task_id}"
+    status.update(status="running", started=time.time())
+    write_status(task_dir, status)
+    try:
+        print(f"Preparing sandbox (profile={opts['profile']} policy={opts['policy']} "
+              f"model={opts['model']})...", file=sys.stderr)
+        prepare_sandbox(name, task_dir, opts, repo)
+        pi = pi_args(opts) + ["--session-dir", SANDBOX_SESSION_DIR]
+        if prompt:
+            pi.append(prompt)
+        term = [a for kv in (f"TERM={os.environ.get('TERM', 'xterm-256color')}",
+                             f"COLORTERM={os.environ.get('COLORTERM', 'truecolor')}")
+                for a in ("--env", kv)]
+        # No stdout redirect: pi draws its TUI straight onto the user's terminal.
+        proc = subprocess.run(["openshell", "sandbox", "exec", "-n", name, "--tty",
+                               "--workdir", SANDBOX_WORK, *PI_ENV, *term, "--", *pi])
+        print("\nSaving workspace and session...", file=sys.stderr)
+        pull_dir(name, task_dir / "output")
+        pull_dir(name, task_dir / "session", SANDBOX_SESSION_DIR)
+        status.update(status="done" if proc.returncode == 0 else "failed", exit_code=proc.returncode)
+    except Exception as exc:  # noqa: BLE001 - report every failure in status
+        status.update(status="error", error=str(exc))
+    finally:
+        sh("openshell", "sandbox", "delete", name, check=False, capture_output=True)
     status["finished"] = time.time()
     write_status(task_dir, status)
     return status
@@ -377,14 +427,15 @@ def main() -> None:
     sub.add_parser("serve")
     sub.add_parser("setup")
     sub.add_parser("config")
-    r = sub.add_parser("run")
-    r.add_argument("prompt")
-    r.add_argument("--profile")
-    r.add_argument("--policy")
-    r.add_argument("--model")
-    r.add_argument("--thinking")
-    r.add_argument("--repo")
-    r.add_argument("--input-tar", help="tar stream of input files ('-' = stdin)")
+    for cmd_name in ("run", "chat"):
+        r = sub.add_parser(cmd_name)
+        r.add_argument("prompt", nargs="?" if cmd_name == "chat" else None, default="")
+        r.add_argument("--profile")
+        r.add_argument("--policy")
+        r.add_argument("--model")
+        r.add_argument("--thinking")
+        r.add_argument("--repo")
+        r.add_argument("--input-tar", help="tar of input files: a path, or '-' for stdin (run only)")
     a = p.parse_args()
     ensure_gateway()  # CLI registration is cheap and idempotent; not persisted
 
@@ -392,16 +443,27 @@ def main() -> None:
         setup()
     elif a.cmd == "config":
         print(json.dumps(config(), indent=2, ensure_ascii=False))
-    elif a.cmd == "run":
+    elif a.cmd in ("run", "chat"):
         try:
             opts = resolve_options(a.profile, a.policy, a.model, a.thinking)
             upload_id = None
             if a.input_tar:
+                if a.input_tar == "-" and a.cmd == "chat":
+                    raise TaskError("chat needs the terminal on stdin; pass --input-tar <path>")
                 src = sys.stdin.buffer if a.input_tar == "-" else open(a.input_tar, "rb")
-                upload_id = save_upload(src, 0, None)
-            task_id = new_task(a.prompt, opts, a.repo, upload_id)
+                with src:
+                    upload_id = save_upload(src, 0, None)
+            task_id = new_task(a.prompt, opts, a.repo, upload_id, mode=a.cmd)
         except TaskError as exc:
             sys.exit(f"error: {exc}")
+        if a.cmd == "chat":
+            try:
+                st = chat_task(task_id, opts, a.repo, a.prompt)
+            except TaskError as exc:
+                sys.exit(f"error: {exc}")
+            print(f"\nchat {task_id}: {st['status']} - workspace: results/tasks/{task_id}/output/ "
+                  f"session: results/tasks/{task_id}/session/", file=sys.stderr)
+            sys.exit(0 if st["status"] == "done" else 1)
         print(f"task {task_id}: profile={opts['profile']} policy={opts['policy']} "
               f"model={opts['model']}", file=sys.stderr)
         st = run_task(task_id, a.prompt, opts, a.repo)

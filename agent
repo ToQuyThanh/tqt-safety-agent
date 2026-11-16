@@ -9,6 +9,7 @@
 #       --model ID          gemini-4-hydrogen | gemini-4-argon | gemini-4-carbon
 #       --thinking LEVEL    off | minimal | low | medium | high
 #       --repo URL          https git repo cloned into workspace/repo
+#   ./agent chat ["<first prompt>"] [options]   interactive pi TUI in a sandbox (same options)
 #   ./agent status <task-id>               print status.json
 #   ./agent config                         list profiles, policies, models
 #   ./agent logs <task-id>                 pi event stream (JSONL)
@@ -30,7 +31,7 @@ case "$cmd" in
           cat "results/tasks/$1/events.jsonl" ;;
   config) exec_orch config ;;
   shell)  docker compose exec orchestrator bash ;;
-  run)
+  run|chat)
     workspace=""; inputs=(); pass=()
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -41,8 +42,10 @@ case "$cmd" in
         *)           pass+=("$1"); shift ;;
       esac
     done
+    tty_orch() { docker compose exec orchestrator python /app/orchestrator.py "$@"; }
     if [ -z "$workspace" ] && [ ${#inputs[@]} -eq 0 ]; then
-      exec_orch run ${pass[@]+"${pass[@]}"} </dev/null; exit
+      if [ "$cmd" = chat ]; then tty_orch chat ${pass[@]+"${pass[@]}"}; else exec_orch run ${pass[@]+"${pass[@]}"} </dev/null; fi
+      exit
     fi
     # Build one tar stream: workspace contents at the root, each --input under its basename.
     # .git, node_modules, .venv and __pycache__ are skipped to keep uploads small.
@@ -52,6 +55,14 @@ case "$cmd" in
       abs=$(cd "$(dirname "$p")" && pwd)/$(basename "$p")
       tar_args+=(-C "$(dirname "$abs")" "$(basename "$abs")")
     done
-    tar -cf - "${tar_args[@]}" | exec_orch run ${pass[@]+"${pass[@]}"} --input-tar - ;;
-  *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
+    if [ "$cmd" = run ]; then
+      tar -cf - "${tar_args[@]}" | exec_orch run ${pass[@]+"${pass[@]}"} --input-tar -
+    else  # chat owns stdin (the terminal): pass the inputs as a file under results/ (= /data)
+      mkdir -p results/.incoming
+      tarname="$(date +%s)-$$.tar"
+      trap 'rm -f "results/.incoming/$tarname"' EXIT
+      tar -cf "results/.incoming/$tarname" "${tar_args[@]}"
+      tty_orch chat ${pass[@]+"${pass[@]}"} --input-tar "/data/.incoming/$tarname"
+    fi ;;
+  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$cmd" ] || exit 2 ;;
 esac

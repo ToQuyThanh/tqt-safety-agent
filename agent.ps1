@@ -8,6 +8,7 @@
 #       --model ID          gemini-4-hydrogen | gemini-4-argon | gemini-4-carbon
 #       --thinking LEVEL    off | minimal | low | medium | high
 #       --repo URL          https git repo cloned into workspace/repo
+#   .\agent.bat chat ["<first prompt>"] [options]  interactive pi TUI in a sandbox
 #   .\agent.bat status <task-id>             print status.json
 #   .\agent.bat config                       list profiles, policies, models
 #   .\agent.bat logs <task-id>               pi event stream (JSONL)
@@ -22,7 +23,7 @@ Set-Location -LiteralPath $PSScriptRoot
 function Fail([string]$msg) { [Console]::Error.WriteLine("agent: $msg"); exit 2 }
 
 function Show-Usage {
-    Get-Content -LiteralPath $PSCommandPath -TotalCount 15 | Select-Object -Skip 1 |
+    Get-Content -LiteralPath $PSCommandPath -TotalCount 16 | Select-Object -Skip 1 |
         ForEach-Object { $_ -replace '^# ?', '' }
 }
 
@@ -34,7 +35,9 @@ function Protect-NativeArgs([string[]]$a) {
 
 # Output flows straight to the caller; read $LASTEXITCODE afterwards.
 function Invoke-Orchestrator([string[]]$OrchArgs) {
-    $full = @('compose', 'exec', '-T', 'orchestrator', 'python', '/app/orchestrator.py') + (Protect-NativeArgs $OrchArgs)
+    # chat needs a TTY: no -T for it.
+    $tflag = if ($OrchArgs[0] -eq 'chat') { @() } else { @('-T') }
+    $full = @('compose', 'exec') + $tflag + @('orchestrator', 'python', '/app/orchestrator.py') + (Protect-NativeArgs $OrchArgs)
     & docker @full
 }
 
@@ -54,6 +57,7 @@ switch ($cmd) {
     'config' { Invoke-Orchestrator @('config'); exit $LASTEXITCODE }
     'shell'  { & docker compose exec orchestrator bash; exit $LASTEXITCODE }
     'run'    { }
+    'chat'   { }
     default  { Show-Usage; if ($cmd) { exit 2 } else { exit 0 } }
 }
 
@@ -82,7 +86,7 @@ for ($i = 0; $i -lt $rest.Count; $i++) {
 }
 
 if (-not $workspace -and $inputs.Count -eq 0) {
-    Invoke-Orchestrator (@('run') + $pass.ToArray())
+    Invoke-Orchestrator (@($cmd) + $pass.ToArray())
     exit $LASTEXITCODE
 }
 
@@ -107,7 +111,7 @@ foreach ($p in $inputs) {
 try {
     & tar @tarArgs
     if ($LASTEXITCODE -ne 0) { Fail "tar failed with exit code $LASTEXITCODE" }
-    Invoke-Orchestrator (@('run') + $pass.ToArray() + @('--input-tar', "/data/.incoming/$tarName"))
+    Invoke-Orchestrator (@($cmd) + $pass.ToArray() + @('--input-tar', "/data/.incoming/$tarName"))
     $rc = $LASTEXITCODE
 } finally {
     Remove-Item -LiteralPath $tarPath -Force -ErrorAction SilentlyContinue
