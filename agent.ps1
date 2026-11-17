@@ -332,12 +332,28 @@ function Quote-Arg([string]$a) {
 
 # Stage the tar at $TarPath into tasks/<id>/input via `orchestrator.py stage` (no copy on
 # disk in results\). PowerShell 5.1 corrupts binary data in native-to-native pipes, so the
-# tar goes in through a cmd.exe `<` redirect (byte-safe). cmd runs in the tar's folder so the
-# command has no quoting problems; the task id is hex.
+# tar goes in through a cmd.exe `<` redirect (byte-safe). cmd must run in the repo folder so
+# `docker compose` finds docker-compose.yml (and .env). The id and tar path reach cmd through
+# env vars after --% (verbatim, no PowerShell quoting), so paths with spaces stay intact.
 function Invoke-Stage([string]$Id, [string]$TarPath) {
-    $line = "docker compose exec -T orchestrator python /app/orchestrator.py stage --task-id $Id --input-tar - < " + (Split-Path -Leaf $TarPath)
-    Push-Location -LiteralPath (Split-Path -Parent $TarPath)
-    try { & cmd /d /s /c $line } finally { Pop-Location }
+    $env:AGENT_STAGE_ID = $Id
+    $env:AGENT_STAGE_TAR = $TarPath
+    Push-Location -LiteralPath $PSScriptRoot
+    try {
+        cmd /d /s /c --% "docker compose exec -T orchestrator python /app/orchestrator.py stage --task-id %AGENT_STAGE_ID% --input-tar - < "%AGENT_STAGE_TAR%""
+    } finally {
+        Pop-Location
+        Remove-Item -LiteralPath Env:AGENT_STAGE_ID, Env:AGENT_STAGE_TAR -ErrorAction SilentlyContinue
+    }
+}
+
+# Run a native command whose stderr is noise (e.g. a git probe outside a repo). Windows
+# PowerShell 5.1 wraps redirected native stderr in ErrorRecords, which the script-wide
+# $ErrorActionPreference = 'Stop' turns into a terminating error; 'Continue' here is local.
+# Read $LASTEXITCODE afterwards.
+function Invoke-NativeQuiet([scriptblock]$Block) {
+    $ErrorActionPreference = 'Continue'
+    & $Block 2>$null
 }
 
 
@@ -477,10 +493,13 @@ try {
         # In a git work tree only non-ignored files go (build output, caches stay home).
         $listed = @()
         if ($workspace -and -not $allFiles -and (Get-Command git -ErrorAction SilentlyContinue)) {
-            $inside = & git -C $workspace rev-parse --is-inside-work-tree 2>$null
+            $inside = Invoke-NativeQuiet { git -C $workspace rev-parse --is-inside-work-tree }
             if ($LASTEXITCODE -eq 0 -and $inside -eq 'true') {
-                $listed = @(& git -C $workspace -c core.quotepath=off ls-files -co --exclude-standard |
-                    Where-Object { $_ -and ($_ -cnotmatch $AgentCopyRegex) -and (Test-Path -LiteralPath (Join-Rel $workspace $_)) })
+                $gitFiles = @(Invoke-NativeQuiet { git -C $workspace -c core.quotepath=off ls-files -co --exclude-standard })
+                if ($LASTEXITCODE -eq 0) {
+                    $listed = @($gitFiles | Where-Object {
+                        $_ -and ($_ -cnotmatch $AgentCopyRegex) -and (Test-Path -LiteralPath (Join-Rel $workspace $_)) })
+                }
             }
         }
         if ($listed.Count -gt 0) {
