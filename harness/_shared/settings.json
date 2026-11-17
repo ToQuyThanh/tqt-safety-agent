@@ -2,10 +2,10 @@
   "defaultProvider": "google-vertex",
   "defaultThinkingLevel": "medium",
   "modelThinkingLevels": {
-    "google/gemini-4-hydrogen": "low",
+    "google/gemini-4-hydrogen": "medium",
     "google/gemini-4-argon": "medium",
     "google/gemini-4-carbon": "high",
-    "google-vertex/gemini-4-hydrogen": "low",
+    "google-vertex/gemini-4-hydrogen": "medium",
     "google-vertex/gemini-4-argon": "medium",
     "google-vertex/gemini-4-carbon": "high",
     "deepseek/deepseek-flash": "low",
@@ -14,6 +14,7 @@
   "defaultProjectTrust": "never",
 
   "quietStartup": true,
+  "hideThinkingBlock": true,
 
   "retry": {
     "enabled": true,
