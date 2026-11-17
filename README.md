@@ -135,6 +135,15 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
 ./agent sync <task-id> <dir> # áp lại thay đổi của một task vào thư mục
 ```
 
+Trên terminal, `./agent run` hỏi trước khi chạy: agent viết lại prompt cho rõ, đề xuất phạm vi, tiêu chí xong,
+giới hạn và tối đa 3 câu hỏi (Enter = đáp án mặc định). Bạn xác nhận, sau đó task chạy đến xong mà không hỏi gì thêm.
+Bỏ qua bằng `--yes` hoặc `AGENT_PREFLIGHT=0` (script/pipe tự bỏ qua). Xem [docs/harness.md](docs/harness.md#hỏi-trước-khi-chạy-không-hỏi-trong-lúc-chạy-preflight).
+
+Trên terminal, kết quả cuối được in dạng dễ đọc: trạng thái, thời gian, token, báo cáo của agent và danh sách
+file thực sự thay đổi. Log lệnh (`+ openshell ...`) nằm ở `results/tasks/<id>/orchestrator.log` thay vì làm rối màn
+hình (`AGENT_VERBOSE=1` để hiện lại, `NO_COLOR=1` để tắt màu). Khi pipe/redirect hoặc có `--json`, `run` vẫn in
+status JSON như trước để script dùng được.
+
 `./agent run` in tiến độ ra stderr trong lúc chạy (`[00:09] running  turn 1: running bash | ...`, `retrying` khi pi tự retry lỗi 429). Chi tiết các field `state` / `progress` trong `status.json`: [docs/files.md](docs/files.md#theo-dõi-tiến-độ).
 
 Với `--workspace`, thay đổi của agent được **ghi ngược về thư mục của bạn** khi task kết thúc. File bạn tự sửa trong lúc đó không bị ghi đè; xem [docs/files.md](docs/files.md#đồng-bộ-ngược-về---workspace). Dùng `--no-sync` nếu chỉ muốn xem kết quả trong `results/`.

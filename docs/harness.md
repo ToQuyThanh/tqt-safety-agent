@@ -13,6 +13,8 @@ harness/
 │   ├── extensions/subagent/  # tool `subagent` (single/parallel/chain), xem docs/subagents.md
 │   ├── agents/               # scout (DeepSeek), planner, reviewer, worker, verifier
 │   ├── skills/
+│   │   ├── prompt-refiner/   # bước 1 mỗi task: viết lại prompt cho rõ, đủ
+│   │   ├── autorun-preflight/ # bước 2: chốt phạm vi, tiêu chí xong, giới hạn
 │   │   ├── run-tests/        # phát hiện và chạy test/lint
 │   │   ├── verify/           # tự kiểm tra trước khi báo xong (test gọn / screenshot UI)
 │   │   └── task-report/      # format báo cáo cuối task
@@ -48,6 +50,32 @@ tự kiểm tra trước khi báo xong bằng skill `verify`:
 Policy `offline` không cho tải về lúc chạy nên skill không tự cài. Khi không có, skill kiểm tra cấu trúc HTML/CSS và
 ghi `Not verified: no screenshot tool in sandbox`. `TODO(verify)`: thêm chromium vào image lúc build (không cần egress
 lúc chạy) sau khi chọn và pin được phiên bản.
+
+## Hỏi trước khi chạy, không hỏi trong lúc chạy (preflight)
+
+Mọi task bắt đầu bằng 2 skill, theo thứ tự ghi trong `_shared/AGENTS.md`:
+
+1. `prompt-refiner`: viết lại yêu cầu cho rõ và đủ (mục tiêu, bối cảnh, kết quả cần có, ràng buộc,
+   tiêu chí xong, giả định), lưu ở `artifacts/notes/refined-prompt.md`.
+2. `autorun-preflight`: chốt phạm vi, những gì không đụng tới, tiêu chí xong và giới hạn (số vòng sửa,
+   hành động phá huỷ...), lưu ở `artifacts/notes/preflight.md`.
+
+`./agent run` chạy trên terminal sẽ hỏi **trước khi** chạy:
+
+1. Một lượt sandbox ngắn (mất vài giây, một lần gọi model; chỉ thấy tên file của workspace, không thấy
+   nội dung) chạy 2 skill ở chế độ preflight và trả về prompt đã refine, phạm vi, tiêu chí xong, giới hạn
+   và tối đa 3 câu hỏi, mỗi câu có sẵn đáp án mặc định.
+2. Bạn trả lời từng câu (Enter = dùng đáp án mặc định), rồi chọn `Y` (chạy), `n` (huỷ, không chạy gì,
+   exit 130) hoặc `e` (thêm ghi chú cho agent).
+3. Prompt của task là bản đã refine cộng với mục `## Preflight (confirmed by the user before the run)`
+   (yêu cầu gốc, phạm vi, tiêu chí, câu trả lời). Từ đây task chạy không hỏi gì nữa. Câu hỏi và câu trả
+   lời được lưu ở `results/tasks/<id>/preflight/preflight.json`.
+
+Không hỏi khi: có `--yes`/`-y`, `AGENT_PREFLIGHT=0`, stdin/stdout không phải terminal (script, pipe,
+CI), hoặc gọi qua HTTP API. Khi đó agent tự viết contract với phạm vi hẹp nhất hợp lý và ghi giả định vào
+báo cáo cuối. Nếu lượt preflight lỗi (model lỗi, JSON hỏng, quá `PREFLIGHT_TIMEOUT_SECONDS`, mặc định 300),
+CLI hỏi có chạy với prompt gốc không. `agent chat` không có lượt này: agent hỏi thẳng trong chat nếu cần.
+Profile `review` bỏ qua cả 2 skill.
 
 ## Pi đọc gì và ở đâu
 
