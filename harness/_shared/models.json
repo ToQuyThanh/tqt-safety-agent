@@ -5,15 +5,15 @@
       "baseUrl": "https://aiplatform.googleapis.com",
       "apiKey": "$GOOGLE_CLOUD_API_KEY",
       "models": [
-        { "id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen (Vertex)", "api": "google-vertex", "reasoning": true, "input": ["text", "image"], "contextWindow": 1048576 },
-        { "id": "gemini-4-carbon",   "name": "Gemini 4 Carbon (Vertex)",   "api": "google-vertex", "reasoning": true, "input": ["text", "image"], "contextWindow": 1048576 }
+        { "id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen (Vertex)", "api": "google-vertex", "reasoning": true, "input": ["text", "image"], "contextWindow": 1048576, "maxTokens": 65536 },
+        { "id": "gemini-4-carbon",   "name": "Gemini 4 Carbon (Vertex)",   "api": "google-vertex", "reasoning": true, "input": ["text", "image"], "contextWindow": 1048576, "maxTokens": 65536 }
       ]
     },
     "google": {
       "apiKey": "$GEMINI_API_KEY",
       "models": [
-        { "id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "api": "google-generative-ai", "reasoning": true, "input": ["text", "image"], "contextWindow": 1048576 },
-        { "id": "gemini-4-carbon",   "name": "Gemini 4 Carbon",   "api": "google-generative-ai", "reasoning": true, "input": ["text", "image"], "contextWindow": 1048576 }
+        { "id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "api": "google-generative-ai", "reasoning": true, "input": ["text", "image"], "contextWindow": 1048576, "maxTokens": 65536 },
+        { "id": "gemini-4-carbon",   "name": "Gemini 4 Carbon",   "api": "google-generative-ai", "reasoning": true, "input": ["text", "image"], "contextWindow": 1048576, "maxTokens": 65536 }
       ]
     }
   }

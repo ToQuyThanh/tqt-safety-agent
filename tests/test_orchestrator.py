@@ -660,7 +660,7 @@ class HParseEvents(Base):
 
     def test_H6_final_length_is_failure_unless_superseded(self):
         _, err, _ = o.parse_events(self.events(_ev("stop", "a"), _ev("length", "cut off")))
-        self.assertEqual(err, "output truncated (stopReason length)")
+        self.assertEqual(err, o.TRUNCATED_ERROR)
         _, err, _ = o.parse_events(self.events(_ev("length", "cut off"), _ev("stop", "done")))
         self.assertIsNone(err)
 
@@ -674,7 +674,7 @@ class HParseEvents(Base):
         os.environ["FAKE_PI_SCRIPT"] = f"printf '%s\\n' '{ev}'; exec >/dev/null"  # drop the later "stop"
         tid = o.new_task("x", opts)
         st = o.run_task(tid, "x", opts)
-        self.assertEqual((st["status"], st["error"]), ("failed", "output truncated (stopReason length)"))
+        self.assertEqual((st["status"], st["error"]), ("failed", o.TRUNCATED_ERROR))
 
     def test_H5_streams_large_file_and_skips_other_events(self):
         big = json.dumps({"type": "tool_execution_update", "details": "x" * 200_000}) + "\n"

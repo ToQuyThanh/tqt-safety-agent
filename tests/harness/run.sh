@@ -14,4 +14,5 @@ python3 -m json.tool harness/_shared/models.json >/dev/null
 node --test --test-concurrency=1 \
   tests/harness/guard.test.mjs \
   tests/harness/subagent-helpers.test.mjs \
+  tests/harness/truncation.test.mjs \
   tests/harness/harness-e2e.test.mjs
