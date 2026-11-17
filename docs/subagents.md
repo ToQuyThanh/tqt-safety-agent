@@ -12,7 +12,7 @@ riêng trong **cùng sandbox**: cùng workspace, cùng policy, context trống. 
 | Chế độ | Tham số | Ghi chú |
 |---|---|---|
 | Single | `{ agent, task }` | Một agent, một việc |
-| Parallel | `{ tasks: [...] }` | Tối đa 8 task, chạy cùng lúc 4 |
+| Parallel | `{ tasks: [...] }` | Tối đa 8 task, chạy cùng lúc 2, mỗi task bắt đầu trễ ngẫu nhiên 0-1,5 s |
 | Chain | `{ chain: [...] }` | Chạy tuần tự; `{previous}` là output của bước trước |
 
 Agent có sẵn, nằm trong `harness/_shared/agents/`:
@@ -38,6 +38,23 @@ Khác với bản ví dụ gốc của pi:
   người dùng upload lên, không đáng tin, và ở `--mode json` cũng không có UI để hỏi xác nhận.
 - **Không lồng nhau:** subagent không gọi được subagent (`TQT_SUBAGENT_DEPTH`).
 - **Mỗi lần chạy subagent đều được ghi lại** vào `/sandbox/artifacts/subagents/` (xem bên dưới).
+
+## Giới hạn và độ ổn định
+
+| Cơ chế | Giá trị | Ghi chú |
+|---|---|---|
+| Timeout mỗi subagent | 900 s, env `TQT_SUBAGENT_TIMEOUT_S` (`0` = tắt) | Hết giờ thì tiến trình con bị dừng (SIGTERM, sau 5 s là SIGKILL), kết quả là `failed` với lỗi `Subagent timed out after ...` |
+| Timeout lệnh bash | 600 s, env `TQT_BASH_TIMEOUT_S` | Do `guard.ts` đặt khi model không truyền `timeout`; áp dụng cho cả agent chính lẫn subagent |
+| Song song | 2 cùng lúc + trễ ngẫu nhiên 0-1,5 s | Giảm 429 khi nhiều subagent gọi cùng provider |
+| Output trả về model | ≤ 50 KB / 2000 dòng (như tool có sẵn của pi) | Parallel: mỗi task được một phần bằng nhau, sau đó cả khối lại bị cắt lần nữa. Thông báo cắt ghi đường dẫn file `.md` đầy đủ trong `/sandbox/artifacts/subagents/` |
+| Chain `{previous}` | Cắt ≤ 50 KB trước khi thay vào | Task được đưa vào `pi` con qua **stdin**, không qua argv, nên không còn `E2BIG` khi task lớn |
+| `stopReason: "length"` | `failed` | Output bị cắt ở giới hạn token output của model, không được coi là thành công |
+| `cwd` | phải tồn tại và nằm trong `/sandbox` (hoặc cwd của phiên) | Sai thì báo lỗi rõ ràng, không chạy tiến trình con |
+| stderr | giữ 20 KB cuối | Cắt ngay khi đang đọc stream |
+| Tool details / `events.jsonl` | bản rút gọn | `details` chỉ giữ text và tool call của assistant (cắt ngắn) để hiển thị trong TUI; update gửi tối đa 1 lần/giây. Transcript đầy đủ nằm trong `<run>.json` (JSON không thụt lề) |
+
+Đo bằng `tests/harness/measure-events.mjs` (4 scout song song, transcript lớn, provider giả): `events.jsonl`
+của agent chính giảm từ khoảng 22 MB xuống khoảng 0,45 MB, text trả cho model từ 200 KB xuống 48,6 KB.
 
 ## DeepSeek
 

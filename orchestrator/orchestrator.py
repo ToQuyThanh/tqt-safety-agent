@@ -14,18 +14,22 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import difflib
+import fcntl
 import json
 import os
 import hashlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -74,7 +78,16 @@ THINKING_LEVELS = {"off", "minimal", "low", "medium", "high"}
 TIMEOUT = int(os.environ.get("TASK_TIMEOUT_SECONDS", "1800"))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "4096")) * 1024 * 1024
 CHAT_SYNC_SECONDS = float(os.environ.get("CHAT_SYNC_SECONDS", "5"))  # 0 = only at exit
-SLOTS = threading.BoundedSemaphore(int(os.environ.get("MAX_PARALLEL_SANDBOXES", "2")))
+# Sandbox slots are flock'd files in DATA_DIR/.slots, shared by the HTTP server and
+# every CLI process (`docker compose exec ... run|chat|review`) on the same volume.
+MAX_PARALLEL = max(1, int(os.environ.get("MAX_PARALLEL_SANDBOXES", "2")))
+SLOT_POLL = 1.0  # seconds between slot checks while a task is queued
+# Timeouts for openshell calls: create/delete/one push chunk, and whole-tree transfers.
+OP_TIMEOUT = int(os.environ.get("OPENSHELL_OP_TIMEOUT", "120"))
+XFER_TIMEOUT = int(os.environ.get("OPENSHELL_XFER_TIMEOUT", "900"))
+PI_TIMEOUT_GRACE = 60  # extra seconds before we kill `sandbox exec` ourselves
+UPLOAD_TTL = float(os.environ.get("UPLOAD_TTL_HOURS", "24")) * 3600  # serve startup sweep
+INTERRUPTED = "orchestrator restarted"
 
 SANDBOX_WORK = "/sandbox/work"
 SANDBOX_AGENT_DIR = "/sandbox/.pi/agent"
@@ -205,8 +218,10 @@ class LimitedReader:
         return data
 
 
-def safe_extract(stream: IO[bytes], dest: Path) -> int:
-    """Extract a (optionally compressed) tar stream; rejects links/absolute/.. paths.
+def safe_extract(stream: IO[bytes], dest: Path, warnings: list[str] | None = None) -> int:
+    """Extract a (optionally compressed) tar stream with tarfile's `data` filter.
+    Links pointing outside `dest` (absolute or via ..) are skipped and noted in
+    `warnings`; absolute or .. paths of other members still fail the whole upload.
     Returns total bytes written."""
     dest.mkdir(parents=True, exist_ok=True)
     total = 0
@@ -215,12 +230,18 @@ def safe_extract(stream: IO[bytes], dest: Path) -> int:
             total += max(member.size, 0)
             if total > MAX_UPLOAD_BYTES:
                 raise TaskError(f"upload exceeds {MAX_UPLOAD_BYTES // 2**20} MB")
-            tar.extract(member, dest, filter="data")
+            try:
+                tar.extract(member, dest, filter="data")
+            except (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError) as exc:
+                if warnings is not None:
+                    warnings.append(f"skipped link {member.name!r}: {exc}")
     return total
 
 
-def save_upload(stream: IO[bytes], length: int, filename: str | None) -> str:
-    """Store an upload: a tar(.gz) archive, or a single file when filename is given."""
+def save_upload(stream: IO[bytes], length: int, filename: str | None,
+                warnings: list[str] | None = None) -> str:
+    """Store an upload: a tar(.gz) archive, or a single file when filename is given.
+    Skipped archive members are appended to `warnings`."""
     if length > MAX_UPLOAD_BYTES:
         raise TaskError(f"upload exceeds {MAX_UPLOAD_BYTES // 2**20} MB")
     upload_id = uuid.uuid4().hex[:12]
@@ -240,7 +261,7 @@ def save_upload(stream: IO[bytes], length: int, filename: str | None) -> str:
                     f.write(chunk)
                     remaining -= len(chunk)
         else:
-            safe_extract(stream, dest)
+            safe_extract(stream, dest, warnings)
     except (tarfile.TarError, OSError, TaskError) as exc:
         shutil.rmtree(dest, ignore_errors=True)
         raise TaskError(f"bad upload: {exc}") from exc
@@ -261,10 +282,15 @@ def link_tree(src: Path, dest: Path) -> None:
     shutil.copytree(src, dest, copy_function=link_or_copy, dirs_exist_ok=True)
 
 
-def sandbox_sh(name: str, script: str, data: bytes | None = None) -> None:
+def sandbox_sh(name: str, script: str, data: bytes | None = None, timeout: float | None = None) -> None:
     """Run a shell snippet in the sandbox (quietly), optionally feeding `data` (< 4 MiB)."""
-    proc = subprocess.run(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--", "sh", "-c", script],
-                          input=data if data is not None else b"", capture_output=True, check=False)
+    timeout = OP_TIMEOUT if timeout is None else timeout
+    try:  # subprocess.run kills the child on timeout
+        proc = subprocess.run(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--", "sh", "-c", script],
+                              input=data if data is not None else b"", capture_output=True, check=False,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"sandbox exec timed out after {timeout}s: {script[:80]}") from None
     if proc.returncode != 0:
         raise RuntimeError(f"sandbox exec failed ({proc.returncode}): {script[:80]}: "
                            f"{proc.stderr.decode(errors='replace')[-500:]}")
@@ -279,7 +305,7 @@ def push_dir(name: str, src: Path, dest: str = SANDBOX_WORK, exclude: tuple[str,
     tar = subprocess.Popen(["tar", "-C", str(src), *excl, "-cf", "-", "."], stdout=subprocess.PIPE)
     gz = subprocess.Popen(["gzip", "-1"], stdin=tar.stdout, stdout=subprocess.PIPE)
     tar.stdout.close()  # gzip owns the pipe now
-    sent, chunks = 0, 0
+    sent, chunks, streamed = 0, 0, False
     try:
         while True:
             chunk = gz.stdout.read(PUSH_CHUNK)  # BufferedReader: full chunk unless EOF
@@ -289,11 +315,19 @@ def push_dir(name: str, src: Path, dest: str = SANDBOX_WORK, exclude: tuple[str,
             sent, chunks = sent + len(chunk), chunks + 1
             if len(chunk) < PUSH_CHUNK:
                 break
+        streamed = True
     finally:
+        # Always reap both packers; on failure kill them first so nothing is left behind.
+        if not streamed:
+            tar.kill()
+            gz.kill()
         gz.stdout.close()
-        if gz.wait() != 0 or tar.wait() != 0:
-            raise RuntimeError(f"packing {src} failed")
-    sandbox_sh(name, f'mkdir -p "{dest}" && tar -C "{dest}" -xzf "{blob}"; rc=$?; rm -f "{blob}"; exit $rc')
+        rcs = (tar.wait(), gz.wait())
+    # Only here, so a failure above keeps its own message instead of this one.
+    if any(rcs):
+        raise RuntimeError(f"packing {src} failed (tar rc {rcs[0]}, gzip rc {rcs[1]})")
+    sandbox_sh(name, f'mkdir -p "{dest}" && tar -C "{dest}" -xzf "{blob}"; rc=$?; rm -f "{blob}"; exit $rc',
+               timeout=XFER_TIMEOUT)
     print(f"+ pushed {src} -> {name}:{dest} ({sent / 2**20:.1f} MiB gz, {chunks} chunk(s))", file=sys.stderr)
     return sent
 
@@ -301,25 +335,45 @@ def push_dir(name: str, src: Path, dest: str = SANDBOX_WORK, exclude: tuple[str,
 PULL_EXCLUDES = (".venv", "node_modules", "__pycache__", ".pytest_cache")  # bulky, regenerable
 
 
-def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK) -> bool:
+def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK, log: Path | None = None) -> bool:
     """Mirror a sandbox dir (default /sandbox/work) into `dest` via a tar stream.
     Extracts into a temp dir and swaps it in, so `dest` is never half-written and
-    files deleted in the sandbox disappear here too. Returns False on failure
-    (dest is then left untouched)."""
+    files deleted in the sandbox disappear here too. Unreadable or changing files
+    are skipped (tar warnings, appended to `log`), not fatal. Returns False on
+    failure (dest is then left untouched)."""
+    old = dest.with_name(f".{dest.name}.old")
+    if not dest.exists() and old.exists():  # a previous pull died between the two renames
+        old.rename(dest)
     tmp = dest.with_name(f".{dest.name}.tmp")
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
-    excl = [f"--exclude={d}" for d in PULL_EXCLUDES]
-    exp = subprocess.Popen(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--",
-                            "tar", "-C", src, *excl, "-cf", "-", "."],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    untar = subprocess.run(["tar", "-C", str(tmp), "--no-same-owner", "-xf", "-"],
-                           stdin=exp.stdout, stderr=subprocess.DEVNULL, check=False)
-    exp.wait()
-    if exp.returncode != 0 or untar.returncode != 0:
+    excl = " ".join(f"--exclude={d}" for d in PULL_EXCLUDES)
+    # GNU tar rc 1 = "some files changed while read": the archive is still complete.
+    script = (f'tar -C "{src}" {excl} --ignore-failed-read --warning=no-file-changed -cf - .; '
+              'rc=$?; [ $rc -eq 1 ] && rc=0; exit $rc')
+    with (open(log, "ab") if log else tempfile.TemporaryFile()) as errf:
+        exp = subprocess.Popen(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--", "sh", "-c", script],
+                               stdout=subprocess.PIPE, stderr=errf)
+        try:
+            untar = subprocess.run(["tar", "-C", str(tmp), "--no-same-owner", "-xf", "-"],
+                                   stdin=exp.stdout, stderr=errf, check=False, timeout=XFER_TIMEOUT)
+            exp.stdout.close()
+            exp.wait(timeout=OP_TIMEOUT)
+            ok = exp.returncode == 0 and untar.returncode == 0
+        except subprocess.TimeoutExpired:
+            errf.write(f"pull {name}:{src} timed out\n".encode())
+            ok = False
+        finally:
+            if exp.poll() is None:
+                exp.kill()
+            exp.wait()
+        if not ok and not log:
+            errf.seek(0)
+            sys.stderr.write(errf.read()[-2000:].decode(errors="replace"))
+    if not ok:
+        print(f"+ pull {name}:{src} failed", file=sys.stderr)
         shutil.rmtree(tmp, ignore_errors=True)
         return False
-    old = dest.with_name(f".{dest.name}.old")
     shutil.rmtree(old, ignore_errors=True)
     if dest.exists():
         dest.rename(old)
@@ -339,30 +393,48 @@ def tree_files(root: Path) -> dict[str, Path]:
 
 
 def same_file(a: Path, b: Path) -> bool:
-    """Equal content? tar keeps mtimes on push and pull, so equal size + mtime means
-    untouched and the hash is skipped (keeps large workspaces fast)."""
+    """Same content and executable bits? Always hashes equal-size files: size+mtime
+    shortcuts miss `cp -p`, `touch -r` and unarchived edits."""
     sa, sb = a.stat(), b.stat()
-    if sa.st_size != sb.st_size:
+    if sa.st_size != sb.st_size or (sa.st_mode & 0o111) != (sb.st_mode & 0o111):
         return False
-    if int(sa.st_mtime) == int(sb.st_mtime):
-        return True
+    if (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino):
+        return True  # hard link (work/ before any pull): identical by definition
     with open(a, "rb") as fa, open(b, "rb") as fb:
         return hashlib.file_digest(fa, "sha256").digest() == hashlib.file_digest(fb, "sha256").digest()
 
 
-def write_changes(task_dir: Path) -> dict:
+def valid_change_path(p: str) -> bool:
+    """changes.txt contract (read line by line by ./agent sync): a relative posix
+    path, no leading '/', no empty / '.' / '..' component, no \\n \\r \\t, valid UTF-8.
+    Anything else could forge rows or escape the workspace, so it is never written."""
+    if not p or p.startswith("/") or any(c in p for c in "\n\r\t"):
+        return False
+    if any(part in ("", ".", "..") for part in p.split("/")):
+        return False
+    try:
+        p.encode("utf-8")  # names that are not UTF-8 arrive as lone surrogates
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def write_changes(task_dir: Path) -> tuple[dict, list[str]]:
     """Compare input/ (before) with work/ (after). Writes changes.txt as
     'A|M|D<TAB>path' lines (read by the ./agent sync step) and changes.patch
-    (unified diff, for review). Returns counts."""
+    (unified diff, for review). Returns (counts, skipped paths as repr())."""
     before, after = tree_files(task_dir / "input"), tree_files(task_dir / "work")
     rows = [("A", p) for p in sorted(after.keys() - before.keys())]
     rows += [("M", p) for p in sorted(before.keys() & after.keys()) if not same_file(before[p], after[p])]
     rows += [("D", p) for p in sorted(before.keys() - after.keys())
              if not any(part in PULL_EXCLUDES for part in p.split("/"))]
-    rows.sort(key=lambda r: r[1])
-    (task_dir / "changes.txt").write_text("".join(f"{op}\t{p}\n" for op, p in rows))
+    skipped = [repr(p) for _, p in rows if not valid_change_path(p)]
+    rows = sorted((r for r in rows if valid_change_path(r[1])), key=lambda r: r[1])
+    if skipped:
+        print(f"+ changes: skipped {len(skipped)} unsafe path(s): {', '.join(skipped[:5])}", file=sys.stderr)
+    (task_dir / "changes.txt").write_text("".join(f"{op}\t{p}\n" for op, p in rows), encoding="utf-8")
     write_patch(task_dir / "changes.patch", rows, before, after)
-    return {k: sum(1 for op, _ in rows if op == k) for k in ("A", "M", "D")}
+    return {k: sum(1 for op, _ in rows if op == k) for k in ("A", "M", "D")}, skipped
 
 
 def _text_lines(f: Path | None) -> list[str] | None:
@@ -384,7 +456,7 @@ def _text_lines(f: Path | None) -> list[str] | None:
 
 
 def write_patch(out: Path, rows: list[tuple[str, str]], before: dict, after: dict) -> None:
-    with open(out, "w") as f:
+    with open(out, "w", encoding="utf-8") as f:
         for op, p in rows:
             a, b = before.get(p), after.get(p)
             old, new = _text_lines(a), _text_lines(b)
@@ -419,7 +491,8 @@ def new_task(prompt: str, opts: dict, repo: str | None = None, upload_id: str | 
         link_tree(DATA_DIR / "uploads" / upload_id, staged)
     (task_dir / "prompt.txt").write_text(prompt)  # status.json keeps only the first 500 chars
     write_status(task_dir, {"id": task_id, "mode": mode, "status": "queued", "prompt": prompt[:500],
-                            "repo": repo, "upload_id": upload_id, **opts, "created": time.time()})
+                            "repo": repo, "upload_id": upload_id, **opts, "created": time.time(),
+                            "owner": owner_marker()})
     return task_id
 
 
@@ -475,7 +548,7 @@ def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None,
     attach = [a for n in providers for a in ("--provider", PROVIDERS[n]["openshell"])]
     sh("openshell", "sandbox", "create", "--name", name, "--from", SANDBOX_IMAGE,
        "--policy", str(POLICY_DIR / f"{opts['policy']}.yaml"), *attach,
-       "--detach", "--", "sleep", "infinity")
+       "--detach", "--", "sleep", "infinity", timeout=OP_TIMEOUT)
     with tempfile.TemporaryDirectory(prefix="harness-") as tmp:
         build_harness(opts["profile"], Path(tmp) / "agent")
         push_dir(name, Path(tmp) / "agent", SANDBOX_AGENT_DIR)
@@ -488,10 +561,12 @@ def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None,
 
 
 def pull_results(name: str, task_dir: Path) -> bool:
-    """Workspace, working notes/subagent runs and pi session back into task_dir."""
-    synced = pull_dir(name, task_dir / "work")
-    pull_dir(name, task_dir / "artifacts", SANDBOX_ARTIFACTS)
-    pull_dir(name, task_dir / "session", SANDBOX_SESSION_DIR)
+    """Workspace, working notes/subagent runs and pi session back into task_dir.
+    tar warnings (skipped files) go to the task's stderr.log."""
+    log = task_dir / "stderr.log"
+    synced = pull_dir(name, task_dir / "work", log=log)
+    pull_dir(name, task_dir / "artifacts", SANDBOX_ARTIFACTS, log=log)
+    pull_dir(name, task_dir / "session", SANDBOX_SESSION_DIR, log=log)
     return synced
 
 
@@ -502,38 +577,128 @@ def pi_args(opts: dict) -> list[str]:
     return args
 
 
+# --------------------------------------------------------------------------- lifecycle
+
+def _proc_start(pid: int) -> str | None:
+    """Start time (clock ticks since boot) of a live process, None if it is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    fields = stat.rsplit(")", 1)[1].split()  # comm may contain spaces
+    return None if fields[0] == "Z" else fields[19]  # field 22 of proc(5)
+
+
+def _boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
+def owner_marker() -> dict:
+    """Identifies this process across PID reuse (container restarts, reboots)."""
+    return {"pid": os.getpid(), "start": _proc_start(os.getpid()), "boot": _boot_id()}
+
+
+def owner_alive(owner) -> bool:
+    if not isinstance(owner, dict) or not isinstance(owner.get("pid"), int) or not owner.get("start"):
+        return False
+    return owner.get("boot") == _boot_id() and _proc_start(owner["pid"]) == owner["start"]
+
+
+@contextlib.contextmanager
+def sandbox_slot(on_wait=None):
+    """Hold one of MAX_PARALLEL slots (flock'd files: shared across processes)."""
+    slot_dir = DATA_DIR / ".slots"
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    waited = False
+    while True:
+        for n in range(MAX_PARALLEL):
+            f = open(slot_dir / str(n), "a")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                f.close()
+                continue
+            try:
+                yield n
+            finally:
+                f.close()  # releases the lock
+            return
+        if not waited and on_wait:
+            on_wait()
+        waited = True
+        time.sleep(SLOT_POLL)
+
+
+ACTIVE: dict[str, Path] = {}  # sandbox name -> task dir, sandboxes this process owns
+ACTIVE_LOCK = threading.Lock()
+
+
+def delete_sandbox(name: str, timeout: float | None = None) -> None:
+    """Best effort; never raises (runs in finally blocks)."""
+    try:
+        sh("openshell", "sandbox", "delete", name, check=False, capture_output=True,
+           timeout=OP_TIMEOUT if timeout is None else timeout)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"warning: deleting sandbox {name} failed: {exc}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def sandbox_session(name: str, task_dir: Path):
+    """Registers the sandbox while in use and always deletes it afterwards."""
+    with ACTIVE_LOCK:
+        ACTIVE[name] = task_dir
+    try:
+        yield
+    finally:
+        delete_sandbox(name)
+        with ACTIVE_LOCK:
+            ACTIVE.pop(name, None)
+
+
 def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None,
              review_src: Path | None = None) -> dict:
     task_dir = DATA_DIR / "tasks" / task_id
-    status = json.loads((task_dir / "status.json").read_text())
     name = f"task-{task_id}"
-    with SLOTS:
-        status.update(status="running", started=time.time())
-        write_status(task_dir, status)
-        try:
-            prepare_sandbox(name, task_dir, opts, repo, review_src)
-            pi = pi_args(opts) + ["--mode", "json", "--session-dir", SANDBOX_SESSION_DIR]
-            with open(task_dir / "events.jsonl", "w") as events, open(task_dir / "stderr.log", "w") as err:
-                proc = sh("openshell", "sandbox", "exec", "-n", name, "--workdir", SANDBOX_WORK,
-                          "--timeout", str(TIMEOUT), *PI_ENV, "--", *pi, prompt,
-                          check=False, stdin=subprocess.DEVNULL,  # else pi waits on piped stdin
-                          stdout=events, stderr=err, timeout=TIMEOUT + 60)
-            synced = pull_results(name, task_dir)
-            summary, llm_error, usage = parse_events(task_dir / "events.jsonl")
-            ok = proc.returncode == 0 and not llm_error and synced
-            status.update(status="done" if ok else "failed", exit_code=proc.returncode,
-                          summary=summary, error=llm_error or (None if synced else "workspace pull failed"),
-                          usage=usage, changes=write_changes(task_dir),
-                          subagents=count_subagent_runs(task_dir))
-            if status.get("review_of"):
-                status["verdict"] = review_verdict(task_dir)
-        except Exception as exc:  # noqa: BLE001 - report every failure in status
-            status.update(status="error", error=str(exc))
-        finally:
-            sh("openshell", "sandbox", "delete", name, check=False, capture_output=True)
-    status["finished"] = time.time()
-    write_status(task_dir, status)
-    return status
+    status = update_status(task_dir, status="queued", owner=owner_marker())
+    result: dict = {}
+    try:
+        with sandbox_slot():
+            update_status(task_dir, status="running", started=time.time())
+            with sandbox_session(name, task_dir):
+                prepare_sandbox(name, task_dir, opts, repo, review_src)
+                pi = pi_args(opts) + ["--mode", "json", "--session-dir", SANDBOX_SESSION_DIR]
+                t0 = time.monotonic()
+                with open(task_dir / "events.jsonl", "w") as events, open(task_dir / "stderr.log", "w") as err:
+                    try:
+                        rc = sh("openshell", "sandbox", "exec", "-n", name, "--workdir", SANDBOX_WORK,
+                                "--timeout", str(TIMEOUT), *PI_ENV, "--", *pi, prompt,
+                                check=False, stdin=subprocess.DEVNULL,  # else pi waits on piped stdin
+                                stdout=events, stderr=err, timeout=TIMEOUT + PI_TIMEOUT_GRACE).returncode
+                    except subprocess.TimeoutExpired:
+                        rc = None
+                timed_out = rc is None or (rc != 0 and time.monotonic() - t0 >= TIMEOUT)
+                synced = pull_results(name, task_dir)  # also after a timeout: keep partial work
+        # Sandbox deleted and slot released: the rest is local work.
+        summary, llm_error, usage = parse_events(task_dir / "events.jsonl")
+        changes, skipped = write_changes(task_dir)
+        ok = rc == 0 and not llm_error and synced
+        result.update(status="done" if ok else "failed", exit_code=rc, summary=summary,
+                      error="timeout" if timed_out else llm_error or (None if synced else "workspace pull failed"),
+                      usage=usage, changes=changes, subagents=count_subagent_runs(task_dir))
+        if skipped:
+            result["skipped_paths"] = skipped
+        if status.get("review_of"):
+            result["verdict"] = review_verdict(task_dir)
+    except Exception as exc:  # noqa: BLE001 - report every failure in status
+        result.update(status="error", error=str(exc))
+    except BaseException as exc:  # SIGTERM/SIGHUP (SystemExit), Ctrl-C: record, then exit
+        result.update(status="error", error=f"interrupted ({type(exc).__name__})")
+        update_status(task_dir, **result, finished=time.time())
+        raise
+    return update_status(task_dir, **result, finished=time.time())
 
 
 def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "") -> dict:
@@ -543,53 +708,62 @@ def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "
     if not sys.stdin.isatty():
         raise TaskError("chat needs a terminal (use `docker compose exec`, without -T)")
     task_dir = DATA_DIR / "tasks" / task_id
-    status = json.loads((task_dir / "status.json").read_text())
     name = f"chat-{task_id}"
-    status.update(status="running", started=time.time())
-    write_status(task_dir, status)
+    update_status(task_dir, status="queued", owner=owner_marker())
+    result: dict = {}
     try:
-        print(f"Preparing sandbox (profile={opts['profile']} policy={opts['policy']} "
-              f"provider={opts['provider']} model={opts['model']})...", file=sys.stderr)
-        prepare_sandbox(name, task_dir, opts, repo)
-        pi = pi_args(opts) + ["--session-dir", SANDBOX_SESSION_DIR]
-        if prompt:
-            pi.append(prompt)
-        term = [a for kv in (f"TERM={os.environ.get('TERM', 'xterm-256color')}",
-                             f"COLORTERM={os.environ.get('COLORTERM', 'truecolor')}")
-                for a in ("--env", kv)]
-        # Keep results/tasks/<id>/work mirrored with /sandbox/work while the TUI runs.
-        stop = threading.Event()
+        with sandbox_slot(on_wait=lambda: print("Waiting for a free sandbox slot "
+                                                f"(MAX_PARALLEL_SANDBOXES={MAX_PARALLEL})...",
+                                                file=sys.stderr)):
+            update_status(task_dir, status="running", started=time.time())
+            with sandbox_session(name, task_dir):
+                print(f"Preparing sandbox (profile={opts['profile']} policy={opts['policy']} "
+                      f"provider={opts['provider']} model={opts['model']})...", file=sys.stderr)
+                prepare_sandbox(name, task_dir, opts, repo)
+                pi = pi_args(opts) + ["--session-dir", SANDBOX_SESSION_DIR]
+                if prompt:
+                    pi.append(prompt)
+                term = [a for kv in (f"TERM={os.environ.get('TERM', 'xterm-256color')}",
+                                     f"COLORTERM={os.environ.get('COLORTERM', 'truecolor')}")
+                        for a in ("--env", kv)]
+                # Keep results/tasks/<id>/work mirrored with /sandbox/work while the TUI runs.
+                stop = threading.Event()
 
-        def mirror() -> None:
-            # Back off on large workspaces: never spend more than ~1/4 of the time pulling.
-            delay = CHAT_SYNC_SECONDS
-            while not stop.wait(delay):
-                t0 = time.monotonic()
-                pull_dir(name, task_dir / "work")
-                delay = max(CHAT_SYNC_SECONDS, 4 * (time.monotonic() - t0))
+                def mirror() -> None:
+                    # Back off on large workspaces: never spend more than ~1/4 of the time pulling.
+                    delay = CHAT_SYNC_SECONDS
+                    while not stop.wait(delay):
+                        t0 = time.monotonic()
+                        pull_dir(name, task_dir / "work", log=task_dir / "stderr.log")
+                        delay = max(CHAT_SYNC_SECONDS, 4 * (time.monotonic() - t0))
 
-        syncer = threading.Thread(target=mirror, daemon=True)
-        if CHAT_SYNC_SECONDS > 0:
-            syncer.start()
-        # No stdout redirect: pi draws its TUI straight onto the user's terminal.
-        proc = subprocess.run(["openshell", "sandbox", "exec", "-n", name, "--tty",
-                               "--workdir", SANDBOX_WORK, *PI_ENV, *term, "--", *pi])
-        stop.set()
-        if syncer.is_alive():
-            syncer.join()
-        print("\nSaving workspace and session...", file=sys.stderr)
-        synced = pull_results(name, task_dir)
-        status.update(status="done" if proc.returncode == 0 and synced else "failed",
-                      exit_code=proc.returncode, changes=write_changes(task_dir),
+                syncer = threading.Thread(target=mirror, daemon=True)
+                if CHAT_SYNC_SECONDS > 0:
+                    syncer.start()
+                try:
+                    # No stdout redirect: pi draws its TUI straight onto the user's terminal.
+                    proc = subprocess.run(["openshell", "sandbox", "exec", "-n", name, "--tty",
+                                           "--workdir", SANDBOX_WORK, *PI_ENV, *term, "--", *pi])
+                finally:
+                    stop.set()
+                    if syncer.is_alive():
+                        syncer.join()
+                print("\nSaving workspace and session...", file=sys.stderr)
+                synced = pull_results(name, task_dir)
+        changes, skipped = write_changes(task_dir)
+        result.update(status="done" if proc.returncode == 0 and synced else "failed",
+                      exit_code=proc.returncode, changes=changes,
                       subagents=count_subagent_runs(task_dir),
                       error=None if synced else "workspace pull failed")
+        if skipped:
+            result["skipped_paths"] = skipped
     except Exception as exc:  # noqa: BLE001 - report every failure in status
-        status.update(status="error", error=str(exc))
-    finally:
-        sh("openshell", "sandbox", "delete", name, check=False, capture_output=True)
-    status["finished"] = time.time()
-    write_status(task_dir, status)
-    return status
+        result.update(status="error", error=str(exc))
+    except BaseException as exc:  # SIGTERM/SIGHUP (SystemExit), Ctrl-C: record, then exit
+        result.update(status="error", error=f"interrupted ({type(exc).__name__})")
+        update_status(task_dir, **result, finished=time.time())
+        raise
+    return update_status(task_dir, **result, finished=time.time())
 
 
 def count_subagent_runs(task_dir: Path) -> int:
@@ -644,42 +818,164 @@ def new_review(parent_id: str, opts: dict, review_id: str | None = None) -> tupl
             shutil.copy2(parent / f, material / dst)
     if (parent / "artifacts").is_dir():
         link_tree(parent / "artifacts", material / "artifacts")
-    st = json.loads((rdir / "status.json").read_text())
-    st["review_of"] = parent_id
-    write_status(rdir, st)
-    pst.setdefault("reviews", []).append(review_id)
-    write_status(parent, pst)
+    update_status(rdir, review_of=parent_id)
+    # Re-read the parent under its lock: another review may have been added meanwhile.
+    with status_lock(parent):
+        pst = read_status(parent)
+        pst.setdefault("reviews", []).append(review_id)
+        write_status(parent, pst)
     return review_id, material, prompt
 
 
 def parse_events(events_file: Path) -> tuple[str, str | None, dict]:
-    """(last assistant text, last LLM error, summed token usage) from pi JSON events."""
+    """(last assistant text, LLM error of the final state, summed token usage) from pi
+    JSON events. Only the last assistant message decides the error: pi retries a
+    failed call (e.g. 429) itself, so an error followed by a good reply is not one.
+    A final stopReason "length" means the answer was cut off: reported as an error.
+    Streams the file (events.jsonl can be large: tool updates carry transcripts)."""
     text, error, usage = "", None, {"input": 0, "output": 0, "cost": 0.0}
-    for line in events_file.read_text(errors="replace").splitlines():
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if ev.get("type") != "message_end":
-            continue
-        msg = ev.get("message") or {}
-        if msg.get("role") != "assistant":
-            continue
-        u = msg.get("usage") or {}
-        usage["input"] += u.get("input", 0)
-        usage["output"] += u.get("output", 0)
-        usage["cost"] += (u.get("cost") or {}).get("total", 0.0)
-        if msg.get("stopReason") == "error":
-            error = (msg.get("errorMessage") or "LLM error")[:2000]
-        parts = [c.get("text", "") for c in msg.get("content", []) if c.get("type") == "text"]
-        text = "".join(parts) or text
+    if not events_file.exists():
+        return text, error, usage
+    with open(events_file, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if '"message_end"' not in line:  # cheap skip before json.loads
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict) or ev.get("type") != "message_end":
+                continue
+            msg = ev.get("message") or {}
+            if msg.get("role") != "assistant":
+                continue
+            u = msg.get("usage") or {}
+            usage["input"] += u.get("input", 0)
+            usage["output"] += u.get("output", 0)
+            usage["cost"] += (u.get("cost") or {}).get("total", 0.0)
+            reason = msg.get("stopReason")
+            if reason == "error":
+                error = (msg.get("errorMessage") or "LLM error")[:2000]
+            elif reason == "length":
+                error = "output truncated (stopReason length)"
+            else:
+                error = None  # a later successful reply supersedes earlier failures
+            parts = [c.get("text", "") for c in msg.get("content", []) if c.get("type") == "text"]
+            text = "".join(parts) or text
     return text, error, usage
 
 
 def write_status(task_dir: Path, status: dict) -> None:
-    tmp = task_dir / "status.json.tmp"
+    """Atomic replace. Read-modify-write callers hold status_lock (update_status)."""
+    tmp = task_dir / f"status.json.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.write_text(json.dumps(status, indent=2, ensure_ascii=False))
     tmp.replace(task_dir / "status.json")
+
+
+def read_status(task_dir: Path) -> dict:
+    return json.loads((task_dir / "status.json").read_text())
+
+
+@contextlib.contextmanager
+def status_lock(task_dir: Path):
+    """Per-task exclusive lock (flock: also across CLI processes) for status.json."""
+    with open(task_dir / ".status.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def update_status(task_dir: Path, **fields) -> dict:
+    """Locked read-modify-write of status.json; returns the new status."""
+    with status_lock(task_dir):
+        status = read_status(task_dir)
+        status.update(fields)
+        write_status(task_dir, status)
+        return status
+
+
+def reconcile_tasks() -> list[str]:
+    """Serve startup: tasks left queued/running by a process that no longer exists
+    (restart, crash, kill -9) become errors. Returns their ids."""
+    fixed = []
+    for f in sorted((DATA_DIR / "tasks").glob("*/status.json")):
+        try:
+            with status_lock(f.parent):
+                st = read_status(f.parent)
+                if st.get("status") in ("queued", "running") and not owner_alive(st.get("owner")):
+                    st.update(status="error", error=INTERRUPTED, finished=time.time())
+                    write_status(f.parent, st)
+                    fixed.append(f.parent.name)
+        except (OSError, ValueError) as exc:
+            print(f"warning: reconcile {f.parent.name}: {exc}", file=sys.stderr)
+    if fixed:
+        print(f"+ reconcile: {len(fixed)} interrupted task(s) marked error: {' '.join(fixed)}", file=sys.stderr)
+    return fixed
+
+
+SANDBOX_NAME_RE = re.compile(r"^(?:task|chat)-([a-f0-9]{12})$")
+
+
+def reap_sandboxes() -> list[str]:
+    """Delete task-*/chat-* sandboxes no live task owns (left by a dead process).
+    Sandboxes of tasks still queued/running in a live process (e.g. a concurrent
+    `docker compose exec ... run`) are kept. Returns the deleted names."""
+    try:
+        out = sh("openshell", "sandbox", "list", "--names", check=False, capture_output=True,
+                 timeout=OP_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"warning: sandbox list failed: {exc}", file=sys.stderr)
+        return []
+    if out.returncode != 0:
+        print(f"warning: sandbox list failed: {out.stderr.strip()[-300:]}", file=sys.stderr)
+        return []
+    reaped = []
+    for name in out.stdout.split():
+        m = SANDBOX_NAME_RE.match(name)
+        if not m:
+            continue
+        try:
+            st = read_status(DATA_DIR / "tasks" / m.group(1))
+        except (OSError, ValueError):
+            st = {}
+        if st.get("status") in ("queued", "running") and owner_alive(st.get("owner")):
+            continue
+        delete_sandbox(name)
+        reaped.append(name)
+    if reaped:
+        print(f"+ reaped orphan sandbox(es): {' '.join(reaped)}", file=sys.stderr)
+    return reaped
+
+
+def sweep_stale(now: float | None = None) -> list[Path]:
+    """Serve startup: drop uploads and results/.incoming files older than UPLOAD_TTL."""
+    cutoff = (now or time.time()) - UPLOAD_TTL
+    removed = []
+    for d in (DATA_DIR / "uploads", DATA_DIR / ".incoming"):
+        for item in d.glob("*") if d.is_dir() else []:
+            try:
+                if item.lstat().st_mtime >= cutoff:
+                    continue
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+                removed.append(item)
+            except OSError as exc:
+                print(f"warning: sweep {item}: {exc}", file=sys.stderr)
+    return removed
+
+
+def stop_active() -> None:
+    """Serve shutdown: worker threads die with the process, so record their tasks
+    as interrupted and delete their sandboxes now (docker stop allows ~10 s)."""
+    with ACTIVE_LOCK:
+        active = dict(ACTIVE)
+    for name, task_dir in active.items():
+        try:
+            update_status(task_dir, status="error", error=INTERRUPTED, finished=time.time())
+        except (OSError, ValueError):
+            pass
+        delete_sandbox(name, timeout=5)
 
 
 def config() -> dict:
@@ -694,7 +990,14 @@ def config() -> dict:
 
 # --------------------------------------------------------------------------- HTTP
 
+TASK_FIELDS = ("prompt", "profile", "policy", "model", "thinking", "provider", "repo", "upload_id")
+
+
 class Handler(BaseHTTPRequestHandler):
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._responded = True
+        super().send_response(code, message)
+
     def _json(self, code: int, body: dict | list) -> None:
         data = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(code)
@@ -703,38 +1006,88 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def do_POST(self) -> None:
-        url = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", 0))
+    def _safely(self, handler) -> None:
+        """Bad input -> 400, anything unexpected -> 500 JSON; never just drop the
+        connection. An unread request body would desync keep-alive, so close."""
+        self._responded = False
         try:
-            if url.path == "/uploads":
-                # Body: tar / tar.gz archive, or raw file bytes with ?filename=name
-                filename = parse_qs(url.query).get("filename", [None])[0]
-                upload_id = save_upload(LimitedReader(self.rfile, length), length, filename)
-                return self._json(201, {"upload_id": upload_id})
-            if url.path == "/tasks":
-                body = json.loads(self.rfile.read(length) or b"{}")
-                opts = resolve_options(body.get("profile"), body.get("policy"),
-                                       body.get("model"), body.get("thinking"),
-                                       body.get("provider"))
-                task_id = new_task(body.get("prompt", ""), opts, body.get("repo"), body.get("upload_id"))
-                threading.Thread(target=run_task, args=(task_id, body["prompt"], opts, body.get("repo")),
-                                 daemon=True).start()
-                return self._json(202, {"id": task_id, **opts})
-            parts = url.path.strip("/").split("/")
-            if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "review":
-                body = json.loads(self.rfile.read(length) or b"{}")
-                opts = resolve_options(body.get("profile") or REVIEW_PROFILE, body.get("policy"),
-                                       body.get("model"), body.get("thinking"), body.get("provider"))
-                review_id, material, prompt = new_review(parts[1], opts)
-                threading.Thread(target=run_task, args=(review_id, prompt, opts, None, material),
-                                 daemon=True).start()
-                return self._json(202, {"id": review_id, "review_of": parts[1], **opts})
-        except (TaskError, json.JSONDecodeError) as exc:
-            return self._json(400, {"error": str(exc)})
-        self._json(404, {"error": "not found"})
+            handler()
+        except TaskError as exc:
+            self.close_connection = True
+            self._reply_error(400, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc(file=sys.stderr)
+            self.close_connection = True
+            self._reply_error(500, f"internal error: {type(exc).__name__}")
+
+    def _reply_error(self, code: int, message: str) -> None:
+        if self._responded:  # headers already sent (streamed download): just close
+            return
+        try:
+            self._json(code, {"error": message})
+        except OSError:
+            pass  # client went away
+
+    def _length(self) -> int:
+        raw = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw)
+        except ValueError:
+            raise TaskError(f"invalid Content-Length {raw[:40]!r}") from None
+        if length < 0:
+            raise TaskError("invalid Content-Length")
+        return length
+
+    def _body(self, length: int) -> dict:
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError as exc:  # JSONDecodeError, UnicodeDecodeError
+            raise TaskError(f"invalid JSON body: {exc}") from None
+        if not isinstance(body, dict):
+            raise TaskError("body must be a JSON object")
+        for key in TASK_FIELDS:
+            if body.get(key) is not None and not isinstance(body[key], str):
+                raise TaskError(f"{key} must be a string")
+        return body
+
+    def do_POST(self) -> None:
+        self._safely(self._post)
 
     def do_GET(self) -> None:
+        self._safely(self._get)
+
+    def _post(self) -> None:
+        url = urlparse(self.path)
+        length = self._length()
+        if url.path == "/uploads":
+            # Body: tar / tar.gz archive, or raw file bytes with ?filename=name
+            filename = parse_qs(url.query).get("filename", [None])[0]
+            warnings: list[str] = []
+            upload_id = save_upload(LimitedReader(self.rfile, length), length, filename, warnings)
+            return self._json(201, {"upload_id": upload_id, **({"warnings": warnings} if warnings else {})})
+        if url.path == "/tasks":
+            body = self._body(length)
+            opts = resolve_options(body.get("profile"), body.get("policy"),
+                                   body.get("model"), body.get("thinking"),
+                                   body.get("provider"))
+            prompt = body.get("prompt") or ""
+            task_id = new_task(prompt, opts, body.get("repo"), body.get("upload_id"))
+            threading.Thread(target=run_task, args=(task_id, prompt, opts, body.get("repo")),
+                             daemon=True).start()
+            return self._json(202, {"id": task_id, **opts})
+        parts = url.path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "review":
+            body = self._body(length)
+            opts = resolve_options(body.get("profile") or REVIEW_PROFILE, body.get("policy"),
+                                   body.get("model"), body.get("thinking"), body.get("provider"))
+            review_id, material, prompt = new_review(parts[1], opts)
+            threading.Thread(target=run_task, args=(review_id, prompt, opts, None, material),
+                             daemon=True).start()
+            return self._json(202, {"id": review_id, "review_of": parts[1], **opts})
+        self.close_connection = True  # body not read
+        self._json(404, {"error": "not found"})
+
+    def _get(self) -> None:
         parts = urlparse(self.path).path.strip("/").split("/")
         if parts == ["health"]:
             return self._json(200, {"ok": True})
@@ -779,6 +1132,11 @@ class Handler(BaseHTTPRequestHandler):
 
 # --------------------------------------------------------------------------- CLI
 
+def _exit_on_signal(signum: int, _frame) -> None:
+    # SystemExit unwinds the stack, so finally blocks record status and delete sandboxes.
+    raise SystemExit(128 + signum)
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -805,6 +1163,8 @@ def main() -> None:
     r.add_argument("--thinking")
     r.add_argument("--task-id", help="12 hex chars for the review task")
     a = p.parse_args()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _exit_on_signal)
     ensure_gateway()  # CLI registration is cheap and idempotent; not persisted
 
     if a.cmd == "setup":
@@ -825,14 +1185,23 @@ def main() -> None:
     elif a.cmd in ("run", "chat"):
         try:
             opts = resolve_options(a.profile, a.policy, a.model, a.thinking, a.provider)
-            upload_id = None
+            upload_id, warnings = None, []
             if a.input_tar:
                 if a.input_tar == "-" and a.cmd == "chat":
                     raise TaskError("chat needs the terminal on stdin; pass --input-tar <path>")
                 src = sys.stdin.buffer if a.input_tar == "-" else open(a.input_tar, "rb")
                 with src:
-                    upload_id = save_upload(src, 0, None)
-            task_id = new_task(a.prompt, opts, a.repo, upload_id, mode=a.cmd, task_id=a.task_id)
+                    upload_id = save_upload(src, 0, None, warnings)
+            try:
+                task_id = new_task(a.prompt, opts, a.repo, upload_id, mode=a.cmd, task_id=a.task_id)
+            finally:
+                # Staged into input/ by hard links: this upload copy is never reused.
+                if upload_id:
+                    shutil.rmtree(DATA_DIR / "uploads" / upload_id, ignore_errors=True)
+            if warnings:
+                for w in warnings:
+                    print(f"warning: {w}", file=sys.stderr)
+                update_status(DATA_DIR / "tasks" / task_id, upload_warnings=warnings)
         except TaskError as exc:
             sys.exit(f"error: {exc}")
         if a.cmd == "chat":
@@ -849,8 +1218,16 @@ def main() -> None:
         print(json.dumps(st, indent=2, ensure_ascii=False))
         sys.exit(0 if st["status"] == "done" else 1)
     else:
+        reconcile_tasks()
+        for item in sweep_stale():
+            print(f"+ swept stale {item}", file=sys.stderr)
+        server = ThreadingHTTPServer(("0.0.0.0", 3000), Handler)
+        threading.Thread(target=reap_sandboxes, daemon=True).start()
         print("orchestrator listening on :3000", file=sys.stderr)
-        ThreadingHTTPServer(("0.0.0.0", 3000), Handler).serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            stop_active()
 
 
 if __name__ == "__main__":

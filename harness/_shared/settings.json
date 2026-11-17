@@ -11,19 +11,17 @@
     "deepseek/deepseek-flash": "low",
     "deepseek/deepseek-v4-pro": "high"
   },
-  "enabledModels": ["google-vertex/gemini-4-*", "google/gemini-4-*", "deepseek/deepseek-*"],
-
   "defaultProjectTrust": "never",
 
   "quietStartup": true,
 
   "retry": {
     "enabled": true,
-    "maxRetries": 4,
-    "baseDelayMs": 3000,
+    "maxRetries": 6,
+    "baseDelayMs": 4000,
     "maxAgentDelayMs": 60000,
     "provider": {
-      "maxRetries": 3,
+      "maxRetries": 0,
       "maxRetryDelayMs": 60000
     }
   },

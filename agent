@@ -8,7 +8,8 @@
 #       --no-sync           do not write changes back into --workspace
 #       --all-files         upload the whole --workspace; default for a git repo is
 #                           only files git does not ignore (tracked + untracked)
-#       --input PATH        copy a file or dir into the workspace (repeatable, never synced back)
+#       --input PATH        copy a file or dir into the workspace (repeatable, never synced back;
+#                           its name must not exist at the top level of --workspace)
 #       --profile NAME      harness profile (harness/<NAME>), default: default
 #       --policy NAME       sandbox policy (policies/<NAME>.yaml), default: from profile
 #       --provider NAME     vertex (default) | aistudio | deepseek
@@ -19,7 +20,8 @@
 #   ./agent review <task-id> [options]     re-validate a finished task in a new sandbox
 #                                          (checks claims, re-runs tests, writes REVIEW.md)
 #   ./agent artifacts <task-id>            list working notes + subagent runs of a task
-#   ./agent sync <task-id> <dir>           apply a task's changes to <dir> (3-way, safe)
+#   ./agent sync <task-id> <dir>           apply a task's changes to <dir> (3-way, safe);
+#                                          AGENT_RESULTS_DIR overrides the results dir
 #   ./agent status <task-id>               print status.json
 #   ./agent config                         list profiles, policies, providers, models
 #   ./agent logs <task-id>                 pi event stream (JSONL)
@@ -27,6 +29,11 @@
 #
 # Per task: results/tasks/<id>/input (before), work (after = /sandbox/work), changes.txt,
 #   changes.patch, artifacts/ (notes, subagents/), session/ (pi session JSONL)
+#
+# Exit codes (run, chat, sync): the task's exit code when it is non-zero (1 = task failed);
+#   otherwise 0 = done and synced cleanly, 3 = synced with conflicts (<file>.agent-<id>
+#   copies written), 4 = sync failures (refused changes.txt rows, failed copy/delete,
+#   missing changes.txt). 2 = usage error.
 set -euo pipefail
 cd "$(dirname "$0")"
 export COPYFILE_DISABLE=1  # macOS tar: no ._AppleDouble files in uploads
@@ -36,49 +43,223 @@ orch()     { docker compose exec -T orchestrator python /app/orchestrator.py "$@
 orch_tty() { docker compose exec    orchestrator python /app/orchestrator.py "$@"; }  # TTY (chat)
 new_id()   { od -An -N6 -tx1 /dev/urandom | tr -d ' \n'; }
 
+# Conflict copies written by sync_back: <file>.agent-<12 hex task id>. Never uploaded again.
+h='[0-9a-f]'; AGENT_COPY_GLOB="*.agent-$h$h$h$h$h$h$h$h$h$h$h$h"; unset h
+
+# _sync_path_ok PATH: changes.txt contract (relative posix, no '' / . / .. component,
+# no TAB/CR/LF). Sets _why and returns 1 when violated. Builtins only (no forks).
+_sync_path_ok() {
+  local rest=$1 c
+  case $rest in
+    '') _why="empty path"; return 1 ;;
+    /*) _why="absolute path"; return 1 ;;
+    *$'\t'*|*$'\r'*|*$'\n'*) _why="control character in path"; return 1 ;;
+  esac
+  while :; do
+    c=${rest%%/*}
+    case $c in ''|.|..) _why="bad path component '$c'"; return 1 ;; esac
+    [ "$c" = "$rest" ] && return 0
+    rest=${rest#*/}
+  done
+}
+
+# _sync_parents ROOT PATH: 0 = every parent directory of ROOT/PATH below ROOT is a real
+# directory (or does not exist yet), 1 = one is a symlink, 2 = one is not a directory.
+# The last verified parent per ROOT is cached (rows are sorted, so neighbours share it).
+_sync_parents() {
+  local root=$1 rest=$2 pre="" c key
+  case $rest in */*) ;; *) return 0 ;; esac
+  key="$root/${rest%/*}"
+  case $root in
+    "$_sp_r1") [ "$key" = "$_sp_k1" ] && return 0 ;;
+    "$_sp_r2") [ "$key" = "$_sp_k2" ] && return 0 ;;
+    "$_sp_r3") [ "$key" = "$_sp_k3" ] && return 0 ;;
+  esac
+  while :; do
+    case $rest in */*) ;; *) break ;; esac
+    c=${rest%%/*}; rest=${rest#*/}; pre=${pre:+$pre/}$c
+    if [ -L "$root/$pre" ]; then return 1
+    elif [ -d "$root/$pre" ]; then :
+    elif [ -e "$root/$pre" ]; then return 2
+    else return 0  # absent: mkdir -p will create real directories
+    fi
+  done
+  case $root in
+    "$_sp_r1") _sp_k1=$key ;; "$_sp_r2") _sp_k2=$key ;; "$_sp_r3") _sp_k3=$key ;;
+  esac
+  return 0
+}
+
+# _sync_copy SRC DST: copy a regular file; never writes through a symlink at DST.
+_sync_copy() {
+  if [ -L "$2" ]; then rm -f "$2" || return 1
+  elif [ -d "$2" ]; then return 1
+  fi
+  cp -p "$1" "$2"
+}
+
 # sync_back <task-id> <dir> [skip-name...]
-# 3-way merge using results/tasks/<id>/input as the common base:
+# 3-way merge using <results>/tasks/<id>/input as the common base
+# (<results> = $SYNC_RESULTS_DIR, default results):
 #   agent changed a file you did not touch   -> written into <dir>
-#   agent deleted a file you did not touch   -> deleted from <dir>
+#   agent deleted a file you did not touch   -> deleted from <dir> (emptied dirs the agent
+#                                               removed are removed too)
 #   you also changed it while the agent ran  -> yours kept; agent's copy saved as <file>.agent-<id>
+#   you deleted a file the agent modified    -> not recreated; agent's copy as <file>.agent-<id>
 # Top-level names in skip-name (the --input paths) are never written into <dir>.
+# changes.txt is not trusted: rows that break the contract or do not match input/ and
+# work/ are refused, and nothing is written or deleted outside <dir> or through a symlink.
+# Returns 0 = clean, 3 = conflicts, 4 = failures (refused rows, failed copy/delete).
 sync_back() {
   local id=$1 dir=$2; shift 2
-  local t="results/tasks/$id" op path top s skip dst new base n_ok=0 n_conf=0 n_skip=0
-  [ -f "$t/changes.txt" ] || { echo "agent: no changes.txt for task $id (task failed early?)" >&2; return 1; }
-  [ -d "$dir" ] || die "sync: '$dir' is not a directory"
-  while IFS=$'\t' read -r op path; do
-    [ -n "$path" ] || continue
+  local t="${SYNC_RESULTS_DIR:-results}/tasks/$id" line op path top s skip dst new base par
+  local n_ok=0 n_conf=0 n_skip=0 n_fail=0 i rows=0
+  local -a dels=() puts=() put_ops=()
+  _sp_r1=$dir _sp_r2="$t/work" _sp_r3="$t/input" _sp_k1="" _sp_k2="" _sp_k3=""
+  case $id in ''|*[!A-Za-z0-9_-]*) echo "agent: sync: bad task id '$id'" >&2; return 4 ;; esac
+  [ -f "$t/changes.txt" ] || { echo "agent: no changes.txt for task $id (task failed early?), nothing synced" >&2; return 4; }
+  [ -d "$dir" ] || { echo "agent: sync: '$dir' is not a directory" >&2; return 4; }
+  _fail() { echo "  !! $*" >&2; n_fail=$((n_fail + 1)); }
+  _conf() { echo "  ! $*" >&2; n_conf=$((n_conf + 1)); }
+
+  # Pass 0: parse + validate every row. Deletes run first so that type swaps work
+  # (dir -> file: the old tree is gone before the file lands; file -> dir likewise).
+  while IFS= read -r line || [ -n "$line" ]; do
+    rows=$((rows + 1))
+    case $line in *$'\t'*) ;; *) _fail "changes.txt row $rows refused: no TAB"; continue ;; esac
+    op=${line%%$'\t'*}; path=${line#*$'\t'}
+    case $op in A|M|D) ;; *) _fail "changes.txt row $rows refused: bad op '$op'"; continue ;; esac
+    if ! _sync_path_ok "$path"; then _fail "changes.txt row $rows refused: $_why"; continue; fi
     top=${path%%/*}; skip=0
-    for s in "$@"; do [ "$top" = "$s" ] && skip=1; done
+    for s in ${1+"$@"}; do [ "$top" = "$s" ] && skip=1; done
     if [ $skip -eq 1 ]; then n_skip=$((n_skip + 1)); continue; fi
-    dst="$dir/$path"; new="$t/work/$path"; base="$t/input/$path"
-    case "$op" in
-      A|M)
-        if [ ! -e "$dst" ] || { [ -f "$base" ] && cmp -s "$dst" "$base"; } || cmp -s "$dst" "$new"; then
-          mkdir -p "$(dirname "$dst")"; cp -p "$new" "$dst"
-          echo "  $op $path" >&2; n_ok=$((n_ok + 1))
-        else
-          cp -p "$new" "$dst.agent-$id"
-          echo "  ! $path changed locally too -> kept yours, agent's copy: $path.agent-$id" >&2
-          n_conf=$((n_conf + 1))
-        fi ;;
-      D)
-        if [ ! -e "$dst" ]; then :
-        elif cmp -s "$dst" "$base"; then rm -f "$dst"; echo "  D $path" >&2; n_ok=$((n_ok + 1))
-        else echo "  ! $path deleted by agent but changed locally -> kept" >&2; n_conf=$((n_conf + 1))
-        fi ;;
-    esac
+    if [ "$op" = D ]; then dels+=("$path"); else puts+=("$path"); put_ops+=("$op"); fi
   done < "$t/changes.txt"
+
+  # Copies and deletes are batched per directory (one cp / rm per directory, not per
+  # file); a failed batch is retried file by file so the culprit is reported.
+  local bop="" bdir="" k; local -a bsrc=() brel=() bops=()
+  _queue() {  # _queue OP DSTDIR SRC REL
+    { [ "$1" = "$bop" ] && [ "$2" = "$bdir" ]; } || _flush
+    bop=$1 bdir=$2; bsrc+=("$3"); brel+=("$4"); bops+=("$1")
+  }
+  _flush() {
+    [ ${#brel[@]} -gt 0 ] || return 0
+    if [ "$bop" = D ]; then
+      if rm -f -- "${bsrc[@]}" 2>/dev/null; then _done_all
+      else
+        k=0
+        while [ $k -lt ${#brel[@]} ]; do
+          if rm -f -- "${bsrc[$k]}"; then _done_one $k; else _fail "D ${brel[$k]}: rm failed"; fi
+          k=$((k + 1))
+        done
+      fi
+      _prune "${brel[0]}"
+    else
+      if cp -p -- "${bsrc[@]}" "$bdir/" 2>/dev/null; then _done_all
+      else
+        k=0
+        while [ $k -lt ${#brel[@]} ]; do
+          if cp -p -- "${bsrc[$k]}" "$dir/${brel[$k]}"; then _done_one $k
+          else _fail "${bops[$k]} ${brel[$k]}: copy failed"; fi
+          k=$((k + 1))
+        done
+      fi
+    fi
+    bop="" bdir=""; bsrc=(); brel=(); bops=()
+  }
+  _done_one() { echo "  ${bops[$1]} ${brel[$1]}" >&2; n_ok=$((n_ok + 1)); }
+  _done_all() { k=0; while [ $k -lt ${#brel[@]} ]; do _done_one $k; k=$((k + 1)); done; }
+  _prune() {  # remove parent dirs of REL the agent removed too, if now empty locally
+    local q=$1 d e empty
+    while :; do
+      case $q in */*) q=${q%/*} ;; *) return 0 ;; esac
+      d="$dir/$q"
+      { [ -d "$t/work/$q" ] || [ -L "$d" ] || [ ! -d "$d" ]; } && return 0
+      empty=1
+      for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+        if [ -e "$e" ] || [ -L "$e" ]; then empty=0; break; fi
+      done
+      [ $empty -eq 1 ] && rmdir "$d" 2>/dev/null || return 0
+    done
+  }
+
+  # Pass 1: deletions.
+  i=0
+  while [ $i -lt ${#dels[@]} ]; do
+    path=${dels[$i]}; i=$((i + 1))
+    dst="$dir/$path"; new="$t/work/$path"; base="$t/input/$path"
+    if ! _sync_parents "$t/input" "$path" || [ ! -f "$base" ] || [ -L "$base" ]; then
+      _fail "D $path refused: not a file in input/"; continue
+    fi
+    if [ -f "$new" ] && [ ! -L "$new" ]; then _fail "D $path refused: still a file in work/"; continue; fi
+    _sync_parents "$dir" "$path"
+    case $? in
+      1) _fail "D $path refused: a parent directory is a symlink"; continue ;;
+      2) continue ;;  # a parent is a file locally: the file is already gone
+    esac
+    if [ -L "$dst" ]; then _conf "$path deleted by agent but is a symlink locally -> kept"
+    elif [ -d "$dst" ]; then _conf "$path deleted by agent but is a directory locally -> kept"
+    elif [ ! -e "$dst" ]; then :
+    elif ! cmp -s "$dst" "$base"; then _conf "$path deleted by agent but changed locally -> kept"
+    else _queue D "${dst%/*}" "$dst" "$path"
+    fi
+  done
+  _flush
+
+  # Pass 2: additions and modifications.
+  i=0
+  while [ $i -lt ${#puts[@]} ]; do
+    path=${puts[$i]}; op=${put_ops[$i]}; i=$((i + 1))
+    dst="$dir/$path"; new="$t/work/$path"; base="$t/input/$path"
+    if ! _sync_parents "$t/work" "$path" || [ ! -f "$new" ] || [ -L "$new" ]; then
+      _fail "$op $path refused: not a file in work/"; continue
+    fi
+    if [ "$op" = M ]; then
+      if ! _sync_parents "$t/input" "$path" || [ ! -f "$base" ] || [ -L "$base" ]; then
+        _fail "M $path refused: not a file in input/"; continue
+      fi
+    elif [ -f "$base" ]; then _fail "A $path refused: already a file in input/"; continue
+    fi
+    _sync_parents "$dir" "$path"
+    case $? in
+      1) _fail "$op $path refused: a parent directory is a symlink"; continue ;;
+      2) _conf "$path: a parent is a file locally -> agent's copy left in $new"; continue ;;
+    esac
+    par=${dst%/*}
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+      if [ "$op" = M ]; then  # you deleted it locally: do not resurrect
+        if [ -d "$par" ] && _sync_copy "$new" "$dst.agent-$id"; then
+          _conf "$path deleted locally but modified by agent -> not recreated, agent's copy: $path.agent-$id"
+        else _conf "$path deleted locally but modified by agent -> not recreated, agent's copy left in $new"
+        fi
+      elif [ -d "$par" ] || mkdir -p "$par"; then _queue "$op" "$par" "$new" "$path"
+      else _fail "$op $path: mkdir failed"
+      fi
+    elif [ ! -L "$dst" ] && [ -f "$dst" ] && { { [ "$op" = M ] && cmp -s "$dst" "$base"; } || cmp -s "$dst" "$new"; }; then
+      _queue "$op" "$par" "$new" "$path"
+    elif _sync_copy "$new" "$dst.agent-$id"; then
+      _conf "$path changed locally too -> kept yours, agent's copy: $path.agent-$id"
+    else _fail "$op $path: changed locally too, and writing $path.agent-$id failed"
+    fi
+  done
+  _flush
+
   local extra=""; [ $n_skip -gt 0 ] && extra=", $n_skip --input files not synced"
-  echo "synced into $dir: $n_ok applied, $n_conf conflicts$extra" >&2
+  echo "synced into $dir: $n_ok applied, $n_conf conflicts, $n_fail failed$extra" >&2
+  unset -f _fail _conf _queue _flush _done_one _done_all _prune
+  [ $n_fail -gt 0 ] && return 4
+  [ $n_conf -gt 0 ] && return 3
+  return 0
 }
 
 cmd=${1:-}; shift || true
 case "$cmd" in
   status) [ -n "${1:-}" ] || die "usage: ./agent status <task-id>"; cat "results/tasks/$1/status.json" ;;
   logs)   [ -n "${1:-}" ] || die "usage: ./agent logs <task-id>"; cat "results/tasks/$1/events.jsonl" ;;
-  sync)   [ -n "${2:-}" ] || die "usage: ./agent sync <task-id> <dir>"; sync_back "$1" "$2" ;;
+  sync)   [ -n "${2:-}" ] || die "usage: ./agent sync <task-id> <dir>"
+          src=0; SYNC_RESULTS_DIR=${AGENT_RESULTS_DIR:-results} sync_back "$1" "$2" || src=$?
+          exit $src ;;
   review) [ -n "${1:-}" ] || die "usage: ./agent review <task-id> [--policy P] [--model M] ..."
           id=$(new_id); rc=0; orch review "$@" --task-id "$id" </dev/null || rc=$?
           [ -f "results/tasks/$id/artifacts/REVIEW.md" ] && echo "report: results/tasks/$id/artifacts/REVIEW.md" >&2
@@ -101,6 +282,20 @@ case "$cmd" in
         *)           pass+=("$1"); shift ;;
       esac
     done
+    # An --input lands at the workspace top level under its basename and is never synced
+    # back, so a clash would hide the agent's edits to that workspace entry: refuse it.
+    i=0
+    for n in ${input_names[@]+"${input_names[@]}"}; do
+      if [ -n "$workspace" ] && { [ -e "$workspace/$n" ] || [ -L "$workspace/$n" ]; }; then
+        die "--input '$n' clashes with '$workspace/$n' (top level of --workspace); rename or move the input"
+      fi
+      j=0
+      for m in "${input_names[@]}"; do
+        [ $j -lt $i ] && [ "$m" = "$n" ] && die "two --input paths share the name '$n'"
+        j=$((j + 1))
+      done
+      i=$((i + 1))
+    done
     id=$(new_id)
     pass+=(--task-id "$id")
     rc=0
@@ -111,7 +306,9 @@ case "$cmd" in
       # One tar: workspace contents at the root, each --input under its basename.
       # .git, node_modules, .venv and __pycache__ are skipped to keep uploads small.
       # In a git work tree only non-ignored files go (build output, caches stay home).
-      tar_args=(--exclude=.git --exclude=node_modules --exclude=.venv --exclude=__pycache__)
+      # <file>.agent-<id> conflict copies from earlier syncs stay home too.
+      tar_args=(--exclude=.git --exclude=node_modules --exclude=.venv --exclude=__pycache__
+                --exclude="$AGENT_COPY_GLOB")
       mkdir -p results/.incoming
       list="results/.incoming/$id.list"; trap 'rm -f "$list" "results/.incoming/$id.tar"' EXIT
       n_listed=0
@@ -120,7 +317,10 @@ case "$cmd" in
         # -co: tracked + untracked, minus ignored (paths relative to $workspace);
         # skip tracked files already deleted on disk.
         git -C "$workspace" ls-files -co --exclude-standard -z \
-          | (cd "$workspace" && while IFS= read -r -d '' f; do { [ -e "$f" ] || [ -L "$f" ]; } && printf '%s\0' "$f"; done) > "$list"
+          | (cd "$workspace" && while IFS= read -r -d '' f; do
+               case $f in $AGENT_COPY_GLOB) continue ;; esac
+               if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi
+             done) > "$list"
         n_listed=$(tr -cd '\0' < "$list" | wc -c | tr -d ' ')
       fi
       if [ "$n_listed" -gt 0 ]; then
@@ -140,10 +340,12 @@ case "$cmd" in
         orch_tty chat "${pass[@]}" --input-tar "/data/.incoming/$id.tar" || rc=$?
       fi
     fi
-    if [ -n "$workspace" ] && [ $sync -eq 1 ] && [ -f "results/tasks/$id/changes.txt" ]; then
+    src=0
+    if [ -n "$workspace" ] && [ $sync -eq 1 ]; then
       echo "" >&2
-      sync_back "$id" "$workspace" ${input_names[@]+"${input_names[@]}"}
+      sync_back "$id" "$workspace" ${input_names[@]+"${input_names[@]}"} || src=$?
     fi
-    exit $rc ;;
+    [ "$rc" -ne 0 ] && exit "$rc"
+    exit $src ;;
   *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; [ -z "$cmd" ] || exit 2 ;;
 esac

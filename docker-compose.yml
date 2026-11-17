@@ -65,9 +65,25 @@ services:
         OPENSHELL_VERSION: *osver
     image: tqt-orchestrator:0.2.0
     restart: unless-stopped
+    # tini as PID 1: forwards SIGTERM to the server (which then records interrupted
+    # tasks and deletes their sandboxes) and reaps zombies of `exec`'d CLI runs.
+    init: true
+    # serve deletes its in-flight sandboxes on SIGTERM (~5s each); docker default is 10s.
+    stop_grace_period: 60s
     # Run as the host user so ./results stays owned by you, not root.
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
-    depends_on: [gateway]
+    # The gateway image has no shell or HTTP client, so it gets no healthcheck;
+    # the orchestrator registers it on startup and tasks fail cleanly if it is down.
+    depends_on:
+      gateway:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     env_file: .env
     environment:
       OPENSHELL_GATEWAY_URL: http://gateway:8080
