@@ -5,7 +5,8 @@
 #       --workspace DIR     contents of DIR become the workspace (/sandbox/work, a git repo
 #                           whose first commit is the upload); the agent's changes are synced
 #                           back into DIR: at the end (run) or every few seconds while
-#                           chatting (chat; log: results\tasks\<id>\live-sync.log)
+#                           chatting (chat; log: results\tasks\<id>\live-sync.log); while
+#                           chatting, your own edits in DIR are sent to the agent too
 #       --no-sync           do not write changes back into --workspace
 #       --resume TASK-ID    continue an earlier chat (its conversation, and its files unless
 #                           --workspace is given); --workspace defaults to the folder TASK-ID
@@ -153,13 +154,14 @@ function Copy-Safe([string]$src, [string]$dst) {
 #                                               removed are removed too)
 #   you also changed it while the agent ran  -> yours kept; agent's copy saved as <file>.agent-<id>
 #   you deleted a file the agent modified    -> not recreated; agent's copy as <file>.agent-<id>
-# Top-level names in $Skip (the --input paths) are never written into <dir>.
+# Top-level names in $Skip (the --input paths) are never written into <dir>, nor are the
+# paths in $Echo (live sync: the user's own pushed edits coming back).
 # The rows are not trusted: rows that break the contract, have a .git path component or do
 # not match <base> and <new> are refused, and nothing is written or deleted outside <dir>
 # or through a link.
 # Returns 0 = clean, 3 = conflicts, 4 = failures. Same semantics as _sync_apply in ./agent.
 # Sets $script:saOk / saConf / saFail (counts) for callers that aggregate several runs.
-function Sync-Apply([string]$BaseDir, [string]$NewDir, [string]$RowsFile, [string]$Dir, [string]$Id, [string[]]$Skip = @()) {
+function Sync-Apply([string]$BaseDir, [string]$NewDir, [string]$RowsFile, [string]$Dir, [string]$Id, [string[]]$Skip = @(), [string[]]$Echo = @()) {
     $script:saOk = 0; $script:saConf = 0; $script:saFail = 1
     if ($Id -cnotmatch '^[A-Za-z0-9_-]+$') { Note "agent: sync: bad task id '$Id'"; return 4 }
     $changes = $RowsFile
@@ -170,7 +172,9 @@ function Sync-Apply([string]$BaseDir, [string]$NewDir, [string]$RowsFile, [strin
     $work = $NewDir; $input0 = $BaseDir
     $rl = Split-Path -Leaf $RowsFile; $bl = (Split-Path -Leaf $BaseDir) + '/'; $nl = (Split-Path -Leaf $NewDir) + '/'
     $dirFull = [IO.Path]::GetFullPath($Dir).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-    $script:saOk = 0; $script:saConf = 0; $script:saFail = 0; $skipped = 0
+    $script:saOk = 0; $script:saConf = 0; $script:saFail = 0; $skipped = 0; $echoed = 0
+    $echoSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($e in $Echo) { if ($e) { [void]$echoSet.Add($e) } }
     function SbFail([string]$m) { Note "  !! $m"; $script:saFail++ }
     function SbConf([string]$m) { Note "  ! $m"; $script:saConf++ }
 
@@ -194,6 +198,7 @@ function Sync-Apply([string]$BaseDir, [string]$NewDir, [string]$RowsFile, [strin
         }
         if ($rel.Split('/') -contains '.git') { SbFail "${rl} row $row refused: .git path component"; continue }
         if ($Skip -ccontains $rel.Split('/')[0]) { $skipped++; continue }
+        if ($echoSet.Contains($rel)) { $echoed++; continue }
         if ($op -ceq 'D') { $dels.Add($rel) } else { $puts.Add([string[]]@($op, $rel)) }
     }
 
@@ -259,6 +264,7 @@ function Sync-Apply([string]$BaseDir, [string]$NewDir, [string]$RowsFile, [strin
     }
 
     $extra = if ($skipped -gt 0) { ", $skipped --input files not synced" } else { '' }
+    if ($echoed -gt 0) { $extra += ", $echoed of your own edits" }
     Note "synced into ${Dir}: $($script:saOk) applied, $($script:saConf) conflicts, $($script:saFail) failed$extra"
     if ($script:saFail -gt 0) { return 4 }
     if ($script:saConf -gt 0) { return 3 }
@@ -280,37 +286,60 @@ function Sync-Back([string]$Id, [string]$Dir, [string[]]$Skip = @(), [string]$Re
 
 # Live sync during `chat --workspace` (orchestrator `chat --live`). The orchestrator keeps
 # <task>\live\: 000000\ = input\, then after each mirror pull that changed work\ it writes
-# <seq>.changes (rows from snapshot seq-1 to seq) and then the snapshot dir <seq>\ (a dir's
-# existence means its .changes is complete); at chat end it writes DONE = the final seq.
+# <seq>.echo (optional: rows that only carry back your own pushed edits), <seq>.changes
+# (rows from snapshot seq-1 to seq) and then the snapshot dir <seq>\ (a dir's existence
+# means its .changes is complete); at chat end it writes DONE = the final seq.
 # Invoke-LiveLoop applies the snapshots in order (base = previous snapshot), deletes each
-# applied base, and returns once the seq in DONE is applied. It runs in a separate hidden
-# PowerShell process (internal command _live-sync) whose stderr is the log file: it must
-# never write to the terminal (pi's TUI owns it).
+# applied base, sends your own edits the other way (Invoke-LivePush), and returns once the
+# seq in DONE is applied. It runs in a separate hidden PowerShell process (internal command
+# _live-sync) whose stderr is the log file: it must never write to the terminal (pi's TUI
+# owns it).
 # Returns the worst Sync-Apply code (0, 3, 4); 9 = the wrapper (ParentPid) vanished first.
 function Invoke-LiveLoop([string]$Id, [string]$Dir, [int]$ParentPid, [string[]]$Skip, [string]$ResultsDir) {
     $t = if ($ResultsDir) { Join-Path (Join-Path $ResultsDir 'tasks') $Id } else { Get-TaskDir $Id }
     $live = Join-Path $t 'live'
     $cur = 0; $worst = 0; $n = 0; $ok = 0; $conf = 0; $fail = 0
     $iv = 2; if ($env:AGENT_LIVE_INTERVAL) { $iv = [double]$env:AGENT_LIVE_INTERVAL }
+    $doPush = $env:AGENT_LIVE_PUSH -ne '0'
+    # Edits made since the upload count: AGENT_LIVE_SINCE = UTC ticks taken before staging.
+    $script:lpSince = [DateTime]::UtcNow
+    if ($env:AGENT_LIVE_SINCE) { $script:lpSince = New-Object DateTime ([long]$env:AGENT_LIVE_SINCE), ([DateTimeKind]::Utc) }
+    $script:lpWait = $null; $script:lpN = 1; $script:lpSent = 0; $script:lpPrev = $null; $script:lpGit = $false
+    if ($doPush -and $env:AGENT_ALL_FILES -ne '1' -and (Get-Command git -ErrorAction SilentlyContinue)) {
+        $inside = Invoke-NativeQuiet { git -C $Dir rev-parse --is-inside-work-tree }
+        $script:lpGit = ($LASTEXITCODE -eq 0 -and $inside -eq 'true')
+    }
     while ($true) {
         while ($true) {
             $a = '{0:D6}' -f $cur; $b = '{0:D6}' -f ($cur + 1)
             if (-not (Test-Path -LiteralPath (Join-Path $live $b) -PathType Container)) { break }
             Note "== snapshot $b ($(Get-Date -Format 'HH:mm:ss'))"
-            $r = Sync-Apply (Join-Path $live $a) (Join-Path $live $b) (Join-Path $live "$b.changes") $Dir $Id $Skip
+            $echo = @()
+            $echoFile = Join-Path $live "$b.echo"
+            if (Test-Path -LiteralPath $echoFile -PathType Leaf) {
+                $echo = @([IO.File]::ReadAllText($echoFile, (New-Object Text.UTF8Encoding $false)).Split("`n") | Where-Object { $_ })
+            }
+            $r = Sync-Apply (Join-Path $live $a) (Join-Path $live $b) (Join-Path $live "$b.changes") $Dir $Id $Skip ([string[]]$echo)
             if ($r -gt $worst) { $worst = $r }
             $n++; $ok += $script:saOk; $conf += $script:saConf; $fail += $script:saFail
             Remove-Item -LiteralPath (Join-Path $live $a) -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath (Join-Path $live "$a.changes") -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $live "$a.echo") -Force -ErrorAction SilentlyContinue
             $cur++
         }
         $doneFile = Join-Path $live 'DONE'
         if (Test-Path -LiteralPath $doneFile -PathType Leaf) {
             $d = ([IO.File]::ReadAllText($doneFile) -replace '[^0-9]', '')
             if ($d -and ([int]$d -le $cur)) {
-                Note ("== summary: $n snapshots, $ok applied, $conf conflicts, $fail failed")
+                if ($script:lpWait) { Note "== push batch $($script:lpWait) not answered before the chat ended (your files are unchanged)" }
+                Note ("== summary: $n snapshots, $ok applied, $conf conflicts, $fail failed; $($script:lpSent) of your edits sent to the agent")
                 Note ("== done: snapshot " + ('{0:D6}' -f $cur) + ' applied')
                 return $worst
+            }
+        } elseif ($doPush) {
+            $baseDir = Join-Path $live ('{0:D6}' -f $cur)
+            if (Test-Path -LiteralPath $baseDir -PathType Container) {
+                try { Invoke-LivePush $t $Dir $baseDir $Skip } catch { Note "  !! push round failed: $($_.Exception.Message)" }
             }
         }
         if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
@@ -319,6 +348,129 @@ function Invoke-LiveLoop([string]$Id, [string]$Dir, [int]$ParentPid, [string[]]$
         }
         Start-Sleep -Seconds $iv
     }
+}
+
+# Same names the upload and the pull leave out, at any depth.
+$PushPrune = @('.git', 'node_modules', '.venv', '__pycache__', '.pytest_cache')
+
+# Get-TreeEntries <root> [-Prune]: {posix rel path: FileSystemInfo} of the files and links
+# under root, never descending into a symlink/junction ($PushPrune dirs skipped with -Prune).
+function Get-TreeEntries([string]$root, [switch]$Prune) {
+    $out = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push('')
+    while ($stack.Count -gt 0) {
+        $rel = $stack.Pop()
+        $abs = if ($rel) { Join-Rel $root $rel } else { $root }
+        try { $items = @((New-Object IO.DirectoryInfo $abs).GetFileSystemInfos()) } catch { continue }
+        foreach ($e in $items) {
+            $r = if ($rel) { "$rel/$($e.Name)" } else { $e.Name }
+            if ((Test-IsDir $e.Attributes) -and -not (Test-Reparse $e.Attributes)) {
+                if ($Prune -and ($PushPrune -ccontains $e.Name)) { continue }
+                $stack.Push($r)
+            } else { $out[$r] = $e }
+        }
+    }
+    return ,$out
+}
+
+function Get-Entry($dict, [string]$key) {
+    $v = $null
+    if ($dict.TryGetValue($key, [ref]$v)) { return $v }
+    return $null
+}
+function Test-PlainFile($e) { return ($null -ne $e) -and -not (Test-Reparse $e.Attributes) -and -not (Test-IsDir $e.Attributes) }
+
+function Copy-Into([string]$src, [string]$dst) {
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dst))
+    [IO.File]::Copy($src, $dst, $true)
+}
+
+# Invoke-LivePush <task-dir> <dir> <base-dir> [skip]: one round of the other direction:
+# your edits in <dir> while chatting are sent to /sandbox/work. Same contract as _live_push
+# in ./agent: files modified since the previous round that differ from <base-dir> (the
+# snapshot last applied), plus files of <base-dir> that were in <dir> last round and are
+# gone now, go to the orchestrator as <task>\push\<n>\ (rows, new\, base\); one batch in
+# flight; the answer is <task>\push\<n>.result (ok|same|conflict|refused|error <TAB> path).
+# The sandbox copy is overwritten only while it still equals the base (or your previous
+# push); otherwise it is a conflict and the agent's version arrives as <file>.agent-<id>.
+function Invoke-LivePush([string]$t, [string]$Dir, [string]$Base, [string[]]$Skip) {
+    $push = Join-Path $t 'push'
+    $utf8 = New-Object Text.UTF8Encoding $false
+    if ($script:lpWait) {
+        $res = Join-Path $push "$($script:lpWait).result"
+        if (-not (Test-Path -LiteralPath $res -PathType Leaf)) { return }
+        $sent = 0; $nconf = 0; $nbad = 0
+        foreach ($line in [IO.File]::ReadAllText($res, $utf8).Split("`n")) {
+            $tab = $line.IndexOf("`t")
+            if ($tab -lt 0) { continue }
+            $st = $line.Substring(0, $tab); $p = $line.Substring($tab + 1)
+            if ($st -ceq 'ok') { $sent++; Note "  > $p" }
+            elseif ($st -ceq 'same') { }
+            elseif ($st -ceq 'conflict') {
+                $nconf++
+                Note "  ! ${p}: changed in the sandbox too -> not sent (yours kept here, the agent's version arrives as $p.agent-<id>)"
+            } else { $nbad++; Note "  !! ${p}: not sent ($st)" }
+        }
+        Note "pushed batch $($script:lpWait): $sent sent, $nconf conflicts, $nbad failed"
+        Remove-Item -LiteralPath $res -Force -ErrorAction SilentlyContinue
+        $script:lpWait = $null; $script:lpSent += $sent
+    }
+    $baseEntries = Get-TreeEntries $Base
+    if ($null -eq $script:lpPrev) {  # first round: the base is what this folder held
+        $script:lpPrev = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($k in $baseEntries.Keys) { if (Test-PlainFile (Get-Entry $baseEntries $k)) { [void]$script:lpPrev.Add($k) } }
+    }
+    $stamp = [DateTime]::UtcNow  # taken before the scan: edits made during it are seen next round
+    $ws = Get-TreeEntries $Dir -Prune
+    $mod = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $ws.Keys) {
+        $e = Get-Entry $ws $k
+        if ((Test-PlainFile $e) -and $e.LastWriteTimeUtc -gt $script:lpSince) { $mod.Add($k) }
+    }
+    if ($script:lpGit -and $mod.Count -gt 0) {
+        $keep = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($f in @(Invoke-NativeQuiet { git -C $Dir -c core.quotepath=off ls-files -co --exclude-standard })) { [void]$keep.Add([string]$f) }
+        $mod = New-Object System.Collections.Generic.List[string] (, [string[]]@($mod | Where-Object { $keep.Contains($_) }))
+    }
+    $bt = Join-Path $push ('.tmp-{0:D6}' -f $script:lpN)
+    Remove-Item -LiteralPath $bt -Recurse -Force -ErrorAction SilentlyContinue
+    [void][IO.Directory]::CreateDirectory($bt)
+    $rows = New-Object System.Text.StringBuilder
+    $nrows = 0
+    foreach ($p in $mod) {
+        if (Get-BadPathReason $p) { continue }
+        if ($p -cmatch $AgentCopyRegex) { continue }
+        if ($Skip -ccontains $p.Split('/')[0]) { continue }
+        $src = Join-Rel $Dir $p
+        $op = 'A'
+        if (Test-PlainFile (Get-Entry $baseEntries $p)) {
+            if (Test-SameFile $src (Join-Rel $Base $p)) { continue }  # e.g. an agent change applied by live sync
+            $op = 'M'
+            try { Copy-Into (Join-Rel $Base $p) (Join-Rel (Join-Path $bt 'base') $p) } catch { continue }
+        }
+        try { Copy-Into $src (Join-Rel (Join-Path $bt 'new') $p) } catch { continue }
+        [void]$rows.Append("$op`t$p`n"); $nrows++
+    }
+    foreach ($p in $script:lpPrev) {
+        if ($ws.ContainsKey($p) -or -not (Test-PlainFile (Get-Entry $baseEntries $p))) { continue }
+        if (Get-BadPathReason $p) { continue }
+        if ($Skip -ccontains $p.Split('/')[0]) { continue }
+        try { Copy-Into (Join-Rel $Base $p) (Join-Rel (Join-Path $bt 'base') $p) } catch { continue }
+        [void]$rows.Append("D`t$p`n"); $nrows++
+    }
+    if ($nrows -gt 0) {
+        [IO.File]::WriteAllText((Join-Path $bt 'rows'), $rows.ToString(), $utf8)
+        $name = '{0:D6}' -f $script:lpN
+        [IO.Directory]::Move($bt, (Join-Path $push $name))
+        $script:lpWait = $name; $script:lpN++
+        Note "== push batch $name ($(Get-Date -Format 'HH:mm:ss')): $nrows of your changes"
+    } else {
+        Remove-Item -LiteralPath $bt -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $script:lpSince = $stamp
+    $script:lpPrev = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($k in $ws.Keys) { [void]$script:lpPrev.Add($k) }
 }
 
 # Quote one argument for Start-Process -ArgumentList (it joins the array with spaces).
@@ -474,7 +626,13 @@ $rc = 0
 # chat --workspace with sync on: changes reach the workspace while chatting (live sync)
 # instead of once at the end.
 $live = ($cmd -eq 'chat') -and $workspace -and $doSync
-if ($live) { $pass.Add('--live') }
+if ($live) {
+    $pass.Add('--live')
+    # Read by the live-sync process: your edits from now on (before the upload) are sent
+    # to the agent, with the same file selection as the upload.
+    $env:AGENT_LIVE_SINCE = [DateTime]::UtcNow.Ticks.ToString()
+    $env:AGENT_ALL_FILES = if ($allFiles) { '1' } else { '0' }
+}
 
 try {
     if ($workspace -or $inputs.Count -gt 0) {
@@ -567,6 +725,7 @@ if ($live) {
             if ($m) { $sum = 'live sync into ' + $workspace + ': ' + ($m -replace '^== summary: ', '') }
         }
         Remove-Item -LiteralPath $liveDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Join-Path (Get-TaskDir $id) 'push') -Recurse -Force -ErrorAction SilentlyContinue
         Note "$sum (log: $liveLog)"
         $src = $lcode
     } else {

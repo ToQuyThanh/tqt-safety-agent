@@ -265,6 +265,44 @@ t_C15_live_sequence() {
   grep -qF "changed locally too" "$C/res/tasks/$ID/live-sync.log" || bad "log lacks the conflict"
 }
 
+t_C18_live_push() {
+  new_case c18; local L="$C/res/tasks/$ID/live" P="$C/res/tasks/$ID/push" n=0 pid
+  mkdir -p "$L/000000"
+  put "$L/000000/f" base; put "$L/000000/h" h0; put "$L/000000/keep" k; put "$L/000000/x.log" l0
+  put "$WS/f" base; put "$WS/h" h0; put "$WS/keep" k; put "$WS/x.log" l0; put "$WS/.gitignore" '*.log'
+  git -C "$WS" init -q
+  AGENT_RESULTS_DIR="$C/res" AGENT_LIVE_INTERVAL=0.1 AGENT_LIVE_DRAIN=20 \
+    "$AGENT" _live-sync "$ID" "$WS" inp > "$C/out" 2>&1 &
+  pid=$!
+  while [ ! -d "$C/res/tasks/$ID/.push-scan" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  sleep 0.3                                          # edits must be newer than the first stamp
+  put "$WS/f" mine; put "$WS/sub/n.txt" n; rm "$WS/h"; put "$WS/x.log" l1
+  put "$WS/f.agent-$ID" copy; put "$WS/node_modules/m.js" m; put "$WS/inp/i" i
+  n=0; while [ ! -d "$P/000001" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  [ -d "$P/000001" ] || bad "no push batch"
+  [ "$(LC_ALL=C sort "$P/000001/rows" | tr '\t\n' ' |')" = "A sub/n.txt|D h|M f|" ] \
+    || bad "rows: $(tr '\t\n' ' |' < "$P/000001/rows")"
+  has "$P/000001/new/f" mine; has "$P/000001/base/f" base; has "$P/000001/new/sub/n.txt" n
+  has "$P/000001/base/h" h0; gone "$P/000001/new/h"; gone "$P/000001/base/sub"
+  printf 'ok\tf\nok\tsub/n.txt\nconflict\th\n' > "$P/000001.result"; rm -rf "$P/000001"
+  n=0; while ! grep -qF "pushed batch 000001" "$C/res/tasks/$ID/live-sync.log" 2>/dev/null && [ $n -lt 100 ]; do
+    sleep 0.1; n=$((n + 1)); done
+  sleep 0.3
+  [ -d "$P/000002" ] && bad "unchanged files were pushed again"
+  put "$WS/f" mine2                                   # edited again before the echo arrives
+  mkdir -p "$L/.tmp-000001"; put "$L/.tmp-000001/f" mine; put "$L/.tmp-000001/h" h0
+  put "$L/.tmp-000001/keep" k; put "$L/.tmp-000001/x.log" l0; put "$L/.tmp-000001/sub/n.txt" n
+  printf 'f\nsub/n.txt\n' > "$L/000001.echo"; printf 'M\tf\nA\tsub/n.txt\n' > "$L/000001.changes"
+  mv "$L/.tmp-000001" "$L/000001"; echo 000001 > "$L/DONE"
+  wait "$pid"; RC=$?
+  rc_is 0; has "$WS/f" mine2; gone "$WS/f.agent-$ID.agent-$ID"; has "$WS/sub/n.txt" n; gone "$WS/h"
+  [ "$(cat "$WS/f.agent-$ID")" = copy ] || bad "conflict copy changed"
+  gone "$P"; gone "$C/res/tasks/$ID/.push-scan"
+  out_has "1 snapshots, 0 applied, 0 conflicts, 0 failed; 2 of your edits sent to the agent"
+  grep -qF "h: changed in the sandbox too" "$C/res/tasks/$ID/live-sync.log" || bad "log lacks the push conflict"
+  grep -qF "2 of your own edits" "$C/res/tasks/$ID/live-sync.log" || bad "log lacks the echo count"
+}
+
 t_C16_live_not_drained() {
   new_case c16; local L="$C/res/tasks/$ID/live"
   mkdir -p "$L/000000"                               # no DONE: the orchestrator died

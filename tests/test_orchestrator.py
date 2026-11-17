@@ -758,6 +758,169 @@ def _ino(p: Path) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
+class P2LivePush(Base):
+    """Issue #8: the user's edits during `chat --live` reach /sandbox/work (3-way, safe)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.name = "chat-push"
+        self.work = self.make_box(self.name)
+        self.tdir = self.tmp / "task"
+        (self.tdir / "input").mkdir(parents=True)
+        self.log = self.tdir / "stderr.log"
+        for rel, text in (("a.txt", "a0"), ("d/b.txt", "b0"), ("gone.txt", "g0")):
+            for root in (self.tdir / "input", self.work):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text)
+        self.snaps = o.LiveSnapshots(self.tdir)
+        self.snaps.start(self.tdir / "input")
+        self.n = 0
+
+    def batch(self, rows: list[tuple[str, str, str | None, str | None]]) -> Path:
+        """rows: (op, path, new content, base content) -> push/<n>/ as ./agent writes it."""
+        self.n += 1
+        b = self.tdir / "push" / f".tmp-{self.n:06d}"
+        for op, rel, new, base in rows:
+            for sub, text in (("new", new), ("base", base)):
+                if text is not None:
+                    (b / sub / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (b / sub / rel).write_text(text)
+        b.mkdir(parents=True, exist_ok=True)
+        (b / "rows").write_text("".join(f"{op}\t{rel}\n" for op, rel, _, _ in rows))
+        final = b.with_name(f"{self.n:06d}")
+        b.rename(final)
+        return final
+
+    def result(self) -> dict[str, str]:
+        f = self.tdir / "push" / f"{self.n:06d}.result"
+        return {line.split("\t", 1)[1]: line.split("\t", 1)[0] for line in f.read_text().splitlines()}
+
+    def test_P2_push_applies_merges_and_marks_echo(self):
+        (self.work / "d" / "b.txt").write_text("agent")  # the agent edited b meanwhile
+        b = self.batch([("M", "a.txt", "mine", "a0"), ("A", "new/n.txt", "n", None),
+                        ("M", "d/b.txt", "mine-b", "b0"), ("D", "gone.txt", None, "g0"),
+                        ("M", "same.txt", "s", "s")])
+        self.assertEqual(o.apply_pushes(self.name, self.tdir, self.snaps, self.log), 1)
+        self.assertFalse(b.exists(), "batch not removed")
+        self.assertEqual(self.result(), {"a.txt": "ok", "new/n.txt": "ok", "d/b.txt": "conflict",
+                                         "gone.txt": "ok", "same.txt": "same"})
+        self.assertEqual((self.work / "a.txt").read_text(), "mine")
+        self.assertEqual((self.work / "new" / "n.txt").read_text(), "n")
+        self.assertEqual((self.work / "d" / "b.txt").read_text(), "agent", "agent edit overwritten")
+        self.assertFalse((self.work / "gone.txt").exists())
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["a.txt", "d", "new"])
+        self.assertFalse(list(self.box(self.name).glob("sandbox/.push-*")), "blob left in sandbox")
+
+        # Second edit of a.txt while the wrapper's base is still the old one: the sandbox
+        # holds the first push, which counts as an accepted state.
+        self.batch([("M", "a.txt", "mine2", "a0")])
+        o.apply_pushes(self.name, self.tdir, self.snaps, self.log)
+        self.assertEqual(self.result(), {"a.txt": "ok"})
+        self.assertEqual((self.work / "a.txt").read_text(), "mine2")
+
+        # The next snapshot carries the user's own edits back: they are listed as echo,
+        # the agent's b.txt edit is not.
+        self.assertTrue(o.pull_work(self.name, self.tdir, log=self.log, quiet=True))
+        self.assertTrue(self.snaps.snapshot(self.tdir / "work"))
+        live = self.tdir / "live"
+        echo = (live / "000001.echo").read_text().splitlines()
+        self.assertEqual(sorted(echo), ["a.txt", "gone.txt", "new/n.txt"])
+        self.assertIn("M\td/b.txt", (live / "000001.changes").read_text())
+
+        # The agent then edits a.txt: a real change again, no longer an echo.
+        (self.work / "a.txt").write_text("agent-a")
+        self.assertTrue(o.pull_work(self.name, self.tdir, log=self.log, quiet=True))
+        self.assertTrue(self.snaps.snapshot(self.tdir / "work"))
+        self.assertFalse((live / "000002.echo").exists())
+        self.assertNotIn("a.txt", self.snaps.pushed)
+        self.assertIn("push chat-push batch 000001: 3 written, 1 conflicts", self.log.read_text())
+
+    def test_P2_unsafe_rows_refused_and_sandbox_links_not_followed(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (self.work / "ln").symlink_to(outside)
+        (self.work / "sub").mkdir()
+        (self.work / "sub" / "f").symlink_to(outside / "x")
+        b = self.batch([("A", ".git/config", "x", None), ("A", "../esc", "x", None),
+                        ("A", "ln/x", "x", None), ("A", "sub/f", "x", None), ("D", "a.txt", None, None)])
+        (b / "new" / "lnk").symlink_to(outside / "secret")
+        with open(b / "rows", "a") as f:
+            f.write("A\tlnk\nX\tbad-op\n")
+        o.apply_pushes(self.name, self.tdir, self.snaps, self.log)
+        res = self.result()
+        for p in (".git/config", "../esc", "a.txt", "lnk", "bad-op"):
+            self.assertEqual(res.get(p), "refused", (p, res))
+        self.assertEqual(res.get("ln/x"), "conflict")
+        self.assertEqual(res.get("sub/f"), "conflict")
+        self.assertEqual(list(outside.iterdir()), [], "wrote through a sandbox symlink")
+        self.assertEqual((self.work / "a.txt").read_text(), "a0")
+
+    def test_P2_sandbox_failure_answers_batch(self):
+        self.batch([("M", "a.txt", "mine", "a0")])
+        os.environ["FAKE_FAIL"] = "PUSH"  # any exec whose arguments contain the blob path
+        with unittest.mock.patch.object(o, "PUSH_APPLY", o.PUSH_APPLY + "\n# PUSH\n"):
+            o.apply_pushes(self.name, self.tdir, self.snaps, self.log)
+        os.environ.pop("FAKE_FAIL")
+        self.assertEqual(self.result(), {"a.txt": "error"})
+        self.assertEqual((self.work / "a.txt").read_text(), "a0")
+        self.assertFalse((self.tdir / "push" / "000001").exists())
+
+
+class P3LivePushRoundTrip(Base):
+    """Issue #8 end to end: the real ./agent live loop and the real orchestrator side."""
+
+    def test_P3_user_edit_reaches_sandbox_and_agent_edit_reaches_workspace(self):
+        task_id = "0123456789ab"
+        name = f"chat-{task_id}"
+        work = self.make_box(name)
+        tdir = self.data / "tasks" / task_id
+        ws = self.tmp / "ws"
+        for root in (tdir / "input", work, ws):
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "a.txt").write_text("a0")
+            (root / "b.txt").write_text("b0")
+        snaps = o.LiveSnapshots(tdir)
+        snaps.start(tdir / "input")
+        env = dict(os.environ, AGENT_RESULTS_DIR=str(self.data), AGENT_LIVE_INTERVAL="0.1",
+                   AGENT_LIVE_DRAIN="30")
+        loop = subprocess.Popen([str(REPO / "agent"), "_live-sync", task_id, str(ws)], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+
+        def tick() -> None:  # one mirror round of the orchestrator
+            o.apply_pushes(name, tdir, snaps, tdir / "stderr.log")
+            if o.pull_work(name, tdir, log=tdir / "stderr.log", quiet=True):
+                snaps.snapshot(tdir / "work")
+
+        def until(cond, what: str) -> None:
+            for _ in range(100):
+                tick()
+                if cond():
+                    return
+                time.sleep(0.1)
+            self.fail(f"timed out waiting for {what}; log: {(tdir / 'live-sync.log').read_text()}")
+
+        try:
+            until(lambda: (tdir / ".push-scan" / "prev").exists(), "the first push round")
+            time.sleep(0.2)
+            (ws / "a.txt").write_text("user")              # the user edits a.txt ...
+            (work / "b.txt").write_text("agent")           # ... while the agent edits b.txt
+            until(lambda: (work / "a.txt").read_text() == "user" and (ws / "b.txt").read_text() == "agent",
+                  "both edits to cross over")
+            (ws / "a.txt").write_text("user2")             # edited again: never clobbered by the echo
+            until(lambda: (work / "a.txt").read_text() == "user2", "the second edit")
+            for _ in range(5):
+                tick()
+                time.sleep(0.1)
+        finally:
+            snaps.done()
+            out = loop.communicate(timeout=60)[0].decode()
+        self.assertEqual(loop.returncode, 0, out)
+        self.assertEqual((ws / "a.txt").read_text(), "user2")
+        self.assertEqual((ws / "b.txt").read_text(), "agent")
+        self.assertEqual(sorted(p.name for p in ws.iterdir()), ["a.txt", "b.txt"], "conflict copies written")
+        self.assertIn("0 conflicts, 0 failed; 2 of your edits sent to the agent", out)
+
+
 class FakeTTY:
     def isatty(self) -> bool:
         return True

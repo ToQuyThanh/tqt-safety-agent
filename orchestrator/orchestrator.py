@@ -23,6 +23,7 @@ import fcntl
 import json
 import os
 import hashlib
+import io
 import re
 import shutil
 import signal
@@ -355,8 +356,9 @@ def claim_staged(task_dir: Path) -> list[str] | None:
     return [str(w) for w in warnings] if isinstance(warnings, list) else []
 
 
-def sandbox_sh(name: str, script: str, data: bytes | None = None, timeout: float | None = None) -> None:
-    """Run a shell snippet in the sandbox (quietly), optionally feeding `data` (< 4 MiB)."""
+def sandbox_sh(name: str, script: str, data: bytes | None = None, timeout: float | None = None) -> bytes:
+    """Run a shell snippet in the sandbox (quietly), optionally feeding `data` (< 4 MiB).
+    Returns its stdout."""
     timeout = OP_TIMEOUT if timeout is None else timeout
     try:  # subprocess.run kills the child on timeout
         proc = subprocess.run(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--", "sh", "-c", script],
@@ -367,6 +369,7 @@ def sandbox_sh(name: str, script: str, data: bytes | None = None, timeout: float
     if proc.returncode != 0:
         raise RuntimeError(f"sandbox exec failed ({proc.returncode}): {script[:80]}: "
                            f"{proc.stderr.decode(errors='replace')[-500:]}")
+    return proc.stdout
 
 
 def push_dir(name: str, src: Path, dest: str = SANDBOX_WORK, exclude: tuple[str, ...] = ()) -> int:
@@ -787,15 +790,25 @@ class LiveSnapshots:
     chat runs): 000000/ = input/, then <seq>.changes (rows from snapshot seq-1 to
     work/) followed by <seq>/ = hard-link snapshot of work/ (a dir's existence means
     its .changes is complete), and DONE = the final seq at chat end. Snapshots are
-    never deleted here: the wrapper removes the ones it applied."""
+    never deleted here: the wrapper removes the ones it applied.
+    `pushed` = {path: sha256 or "-" (deleted)} of the user's edits written into the
+    sandbox by apply_pushes(). A snapshot row that only reflects such an edit is listed
+    in <seq>.echo, so the wrapper does not write the user's own change back over a newer
+    local edit (or report it as a conflict)."""
 
     def __init__(self, task_dir: Path):
         self.dir = task_dir / "live"
         self.seq = 0
         self.started = False
+        self.pushed: dict[str, str] = {}
 
-    def _publish(self, seq: int, src: Path, rows: list[tuple[str, str]] | None) -> None:
+    def _publish(self, seq: int, src: Path, rows: list[tuple[str, str]] | None,
+                 echo: list[str] | None = None) -> None:
         name = f"{seq:06d}"
+        if echo:
+            tmpe = self.dir / f".tmp-{name}.echo"
+            tmpe.write_text("".join(f"{p}\n" for p in echo), encoding="utf-8")
+            tmpe.replace(self.dir / f"{name}.echo")
         if rows is not None:
             tmpc = self.dir / f".tmp-{name}.changes"
             tmpc.write_text(format_rows(rows), encoding="utf-8")
@@ -818,7 +831,16 @@ class LiveSnapshots:
         rows, _, _, _ = change_rows(self.dir / f"{self.seq:06d}", work)
         if not rows:
             return False
-        self._publish(self.seq + 1, work, rows)
+        echo = []
+        for op, p in rows:
+            want = self.pushed.get(p)
+            if want is None:
+                continue
+            if want == ("-" if op == "D" else _sha256(work / p)):
+                echo.append(p)  # the sandbox still holds exactly what the user pushed
+            else:
+                del self.pushed[p]  # the agent changed it since: a real change again
+        self._publish(self.seq + 1, work, rows, echo)
         self.seq += 1
         return True
 
@@ -831,6 +853,211 @@ class LiveSnapshots:
             tmp.replace(self.dir / "DONE")
         except OSError as exc:
             print(f"warning: writing {self.dir}/DONE failed: {exc}", file=sys.stderr)
+
+
+def _sha256(f: Path) -> str:
+    h = hashlib.sha256()
+    with open(f, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _regular_under(root: Path, rel: str) -> Path | None:
+    """root/rel when it is a regular file reached through real directories only (no
+    symlink at any level), else None."""
+    cur = root
+    parts = rel.split("/")
+    for i, part in enumerate(parts):
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if i < len(parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+        elif not stat.S_ISREG(st.st_mode):
+            return None
+    return cur
+
+
+# Runs in the sandbox: python3 -c PUSH_APPLY <blob.tar> <work dir>. The tar holds `m`
+# (manifest: [{p: path, n: new sha256 or "-" for a delete, ok: [accepted current
+# states], x: mode for new files}]) and f/<i> (content of entry i). An entry is written
+# only when the sandbox file is currently in one of the `ok` states ("-" = absent), so
+# an edit the agent made since the user's base is never overwritten. Prints one status
+# per entry as JSON: ok | same (already the new state) | conflict | error.
+PUSH_APPLY = r"""
+import hashlib, json, os, sys, tarfile
+blob, root = sys.argv[1], sys.argv[2]
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+def state(p):  # "-" absent, sha256 of a regular file, None = dir / symlink / bad parent
+    cur = root
+    for c in p.split("/")[:-1]:
+        cur = os.path.join(cur, c)
+        if os.path.islink(cur):
+            return None
+        if not os.path.lexists(cur):
+            return "-"
+        if not os.path.isdir(cur):
+            return None
+    dst = os.path.join(root, p)
+    if not os.path.lexists(dst):
+        return "-"
+    if os.path.islink(dst) or not os.path.isfile(dst):
+        return None
+    return sha(dst)
+out = []
+try:
+    with tarfile.open(blob) as t:
+        for i, e in enumerate(json.load(t.extractfile("m"))):
+            dst = os.path.join(root, e["p"])
+            try:
+                cur = state(e["p"])
+                if cur is not None and cur == e["n"]:
+                    out.append("same")
+                    continue
+                if cur is None or cur not in e["ok"]:
+                    out.append("conflict")
+                    continue
+                if e["n"] == "-":
+                    os.unlink(dst)
+                else:
+                    mode = os.stat(dst).st_mode & 0o7777 if cur != "-" else e["x"]
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    tmp = os.path.join(os.path.dirname(dst), ".agent-push.tmp")
+                    with t.extractfile("f/%d" % i) as src, open(tmp, "wb") as f:
+                        for b in iter(lambda: src.read(1 << 20), b""):
+                            f.write(b)
+                    os.chmod(tmp, mode)
+                    os.replace(tmp, dst)
+                out.append("ok")
+            except OSError:
+                out.append("error")
+finally:
+    os.unlink(blob)
+print(json.dumps(out))
+"""
+
+PUSH_DIR = "push"  # tasks/<id>/push/<seq>/: the user's edits during `chat --live`, from ./agent
+
+
+def _push_batch(name: str, batch: Path, snaps: LiveSnapshots) -> list[tuple[str, str]]:
+    """Apply one batch written by ./agent (rows = changes.txt rows from the wrapper's
+    base snapshot to the user's workspace; new/<path> = the user's file, base/<path> =
+    the base's file) to the sandbox. Returns [(status, path)]."""
+    rows = (batch / "rows").read_text(encoding="utf-8", errors="surrogateescape").split("\n")
+    results: list[tuple[str, str]] = []
+    entries: list[dict] = []
+    files: list[Path | None] = []
+    for line in rows:
+        if not line:
+            continue
+        op, _, p = line.partition("\t")
+        if op not in ("A", "M", "D") or not valid_change_path(p) or excluded_path(p):
+            results.append(("refused", p or line))
+            continue
+        base = _regular_under(batch / "base", p)
+        if op == "D":
+            if base is None:
+                results.append(("refused", p))
+                continue
+            new, new_sha = None, "-"
+        else:
+            new = _regular_under(batch / "new", p)
+            if new is None:
+                results.append(("refused", p))
+                continue
+            new_sha = _sha256(new)
+        base_sha = _sha256(base) if base is not None else "-"
+        if new_sha == base_sha:
+            results.append(("same", p))
+            continue
+        ok = sorted({base_sha} | ({snaps.pushed[p]} if p in snaps.pushed else set()))
+        mode = 0o755 if new is not None and os.stat(new).st_mode & 0o111 else 0o644
+        entries.append({"p": p, "n": new_sha, "ok": ok, "x": mode})
+        files.append(new)
+    if not entries:
+        return results
+    with tempfile.TemporaryFile() as tf:
+        with tarfile.open(fileobj=tf, mode="w") as t:
+            man = json.dumps(entries).encode()
+            info = tarfile.TarInfo("m")
+            info.size = len(man)
+            t.addfile(info, io.BytesIO(man))
+            for i, f in enumerate(files):
+                if f is not None:
+                    t.add(str(f), arcname=f"f/{i}", recursive=False)
+        tf.seek(0)
+        blob = f"/sandbox/.push-{uuid.uuid4().hex[:8]}.tar"
+        first = True
+        while True:
+            chunk = tf.read(PUSH_CHUNK)
+            if not chunk and not first:
+                break
+            sandbox_sh(name, f'cat {">" if first else ">>"} "{blob}"', chunk)
+            first = False
+            if len(chunk) < PUSH_CHUNK:
+                break
+    try:
+        out = sandbox_sh(name, f'exec python3 -c \'{PUSH_APPLY}\' "{blob}" "{SANDBOX_WORK}"',
+                         timeout=XFER_TIMEOUT)
+        states = json.loads(out.decode().strip().splitlines()[-1])
+        if not isinstance(states, list) or len(states) != len(entries):
+            raise ValueError("bad reply")
+    except (RuntimeError, ValueError, IndexError) as exc:
+        with contextlib.suppress(RuntimeError):
+            sandbox_sh(name, f'rm -f "{blob}"')
+        results += [("error", e["p"]) for e in entries]
+        raise _PushError(results, str(exc)) from None
+    for e, st in zip(entries, states):
+        if st in ("ok", "same"):
+            snaps.pushed[e["p"]] = e["n"]
+        results.append((st if st in ("ok", "same", "conflict") else "error", e["p"]))
+    return results
+
+
+class _PushError(Exception):
+    def __init__(self, results: list[tuple[str, str]], why: str):
+        super().__init__(why)
+        self.results = results
+
+
+def apply_pushes(name: str, task_dir: Path, snaps: LiveSnapshots, log: Path | None) -> int:
+    """Apply every pending tasks/<id>/push/<seq>/ batch in order: each one is answered
+    with <seq>.result ('status<TAB>path' lines) and then removed, so the wrapper can
+    send the next one. Returns the number of batches handled. Never prints (it runs
+    next to pi's TUI); notes go to `log`."""
+    push = task_dir / PUSH_DIR
+    if not push.is_dir():
+        return 0
+    done = 0
+    for batch in sorted(push.iterdir()):
+        if not re.fullmatch(r"\d{6}", batch.name) or batch.is_symlink() or not batch.is_dir():
+            continue
+        try:
+            results = _push_batch(name, batch, snaps)
+            why = ""
+        except _PushError as exc:
+            results, why = exc.results, str(exc)
+        except (OSError, UnicodeError) as exc:
+            results, why = [], f"{type(exc).__name__}: {exc}"
+        tmp = push / f".tmp-{batch.name}.result"
+        tmp.write_text("".join(f"{st}\t{p}\n" for st, p in results), encoding="utf-8",
+                       errors="surrogateescape")
+        tmp.replace(push / f"{batch.name}.result")
+        shutil.rmtree(batch, ignore_errors=True)
+        n = {k: sum(1 for st, _ in results if st == k) for k in ("ok", "conflict")}
+        _pull_note(f"+ push {name} batch {batch.name}: {n['ok']} written, {n['conflict']} conflicts"
+                   f"{', failed: ' + why if why else ''}", log, quiet=True)
+        done += 1
+    return done
 
 
 def _text_lines(f: Path | None) -> list[str] | None:
@@ -1191,6 +1418,8 @@ def _chat(task_dir: Path, name: str, log: Path, opts: dict, repo: str | None, pr
                     while not stop.wait(delay):
                         t0 = time.monotonic()
                         try:  # never print here: pi's TUI owns the terminal
+                            if snaps is not None and snaps.started:
+                                apply_pushes(name, task_dir, snaps, log)  # the user's edits first
                             if pull_work(name, task_dir, log=log, quiet=True) and snaps is not None:
                                 snaps.snapshot(task_dir / "work")
                             pull_dir(name, task_dir / "session", SANDBOX_SESSION_DIR, log=log, quiet=True)
