@@ -33,34 +33,54 @@ rc_is()     { [ "$RC" = "$1" ] || bad "exit code $RC, expected $1"; }
 out_has()   { grep -qF -- "$1" "$C/out" || bad "output lacks '$1'"; }
 
 # fake docker on PATH for run/chat tests: emulates the orchestrator for one task.
-# FAKE_MODE: clean | conflict | fail | taskfail | nochanges. Records the uploaded tar listing.
+# FAKE_MODE: clean | conflict | fail | taskfail | nochanges | live. `stage` records the
+# uploaded tar listing in FAKE_UPLOAD; every call appends its arguments to FAKE_ARGS.
+# `chat --live` writes live/000000 (base), live/000001 (agent) + .changes and live/DONE.
 make_fake_docker() {
   mkdir -p "$TMP/fakebin"
   cat > "$TMP/fakebin/docker" <<'EOF'
 #!/usr/bin/env bash
-id=""; prev=""; for a in "$@"; do [ "$prev" = --task-id ] && id=$a; prev=$a; done
+id=""; prev=""; sub=""; live=0
+for a in "$@"; do
+  [ "$prev" = --task-id ] && id=$a; prev=$a
+  case $a in stage|run|chat) [ -z "$sub" ] && sub=$a ;; --live) live=1 ;; esac
+done
+printf '%s\n' "$*" >> "$FAKE_ARGS"
 [ -n "$id" ] || exit 99
-tar -tf - > "$FAKE_UPLOAD" 2>/dev/null
-t="$FAKE_RESULTS/tasks/$id"; mkdir -p "$t/input" "$t/work"
+t="$FAKE_RESULTS/tasks/$id"
+if [ "$sub" = stage ]; then
+  mkdir -p "$t/input"; tar -tf - > "$FAKE_UPLOAD" 2>/dev/null; : > "$t/.staged"; exit 0
+fi
+case " $* " in *" --input-tar "*) exit 98 ;; esac  # the wrapper must stage instead
+mkdir -p "$t/input" "$t/work"
 printf base > "$t/input/f.txt"; printf agent > "$t/work/f.txt"
 case $FAKE_MODE in
   clean|conflict|taskfail) printf 'M\tf.txt\n' > "$t/changes.txt" ;;
   fail) printf 'A\t../escape\n' > "$t/changes.txt" ;;
-  nochanges) ;;
+  nochanges|live) ;;
 esac
+if [ $live -eq 1 ]; then
+  L=$t/live; mkdir -p "$L/000000" "$L/000001"
+  printf base > "$L/000000/f.txt"; printf agent > "$L/000001/f.txt"
+  printf 'M\tf.txt\n' > "$L/000001.changes"; echo 1 > "$L/DONE"
+fi
 [ "$FAKE_MODE" = taskfail ] && exit 1
 exit 0
 EOF
   chmod +x "$TMP/fakebin/docker"
 }
 # run_case MODE ARGS...: ./agent run with the fake docker; agent copied next to a fake results/
-run_case() {
-  local mode=$1; shift
+# chat_case MODE ARGS...: same for ./agent chat
+run_case()  { agent_case run "$@"; }
+chat_case() { agent_case chat "$@"; }
+agent_case() {
+  local cmd=$1 mode=$2; shift 2
   mkdir -p "$C/bin/results"; cp "$AGENT" "$C/bin/agent"
-  FAKE_MODE=$mode FAKE_RESULTS="$C/bin/results" FAKE_UPLOAD="$C/uploaded.txt" \
-    PATH="$TMP/fakebin:$PATH" "$C/bin/agent" run "prompt" "$@" > "$C/out" 2>&1
+  FAKE_MODE=$mode FAKE_RESULTS="$C/bin/results" FAKE_UPLOAD="$C/uploaded.txt" FAKE_ARGS="$C/args.txt" \
+    AGENT_LIVE_INTERVAL=0.1 PATH="$TMP/fakebin:$PATH" "$C/bin/agent" "$cmd" "prompt" "$@" > "$C/out" 2>&1 < /dev/null
   RC=$?
 }
+last_id() { sed -n 's/.*--task-id \([0-9a-f]*\).*/\1/p' "$C/args.txt" | tail -1; }
 
 # ------------------------------------------------------------------ tests
 t_C1_newline_row_cannot_delete() {
@@ -198,6 +218,79 @@ t_C12_conflict_copies_not_uploaded() {
     grep -q "f.txt.agent-notes" "$C/uploaded.txt" || bad "$mode: f.txt.agent-notes not uploaded"
     put "$WS/f.txt" base
   done
+}
+
+t_C13_sync_apply_explicit_dirs() {
+  new_case c13; local B="$C/snap/b" N="$C/snap/n"
+  put "$B/f" 1; put "$N/f" 2; put "$B/gone" g; put "$N/new" n
+  put "$WS/f" 1; put "$WS/gone" g
+  printf 'M\tf\nD\tgone\nA\tnew\n' > "$C/rows"
+  "$AGENT" _sync-apply "$B" "$N" "$C/rows" "$WS" "$ID" > "$C/out" 2>&1; RC=$?
+  rc_is 0; has "$WS/f" 2; gone "$WS/gone"; has "$WS/new" n; out_has "3 applied"
+  # bad rows are reported with the rows file's name; skip names are honoured
+  put "$N/skip/x" s; printf 'A\tskip/x\nbogus\n' > "$C/rows2"
+  "$AGENT" _sync-apply "$B" "$N" "$C/rows2" "$WS" "$ID" skip > "$C/out" 2>&1; RC=$?
+  rc_is 4; gone "$WS/skip"; out_has "rows2 row 2 refused: no TAB"; out_has "1 --input files not synced"
+}
+
+t_C14_git_rows_refused() {
+  new_case c14
+  put "$W/.git/config" evil; put "$W/repo/.git/HEAD" evil; put "$W/a.git/x" ok; put "$W/.gitignore" ok
+  put "$I/sub/.git/index" i; put "$WS/sub/.git/index" i
+  rows 'A\t.git/config\nA\trepo/.git/HEAD\nD\tsub/.git/index\nA\ta.git/x\nA\t.gitignore\n'
+  sync_case
+  gone "$WS/.git"; gone "$WS/repo"; has "$WS/sub/.git/index" i
+  has "$WS/a.git/x" ok; has "$WS/.gitignore" ok; rc_is 4; out_has ".git path component"
+}
+
+t_C15_live_sequence() {
+  new_case c15; local L="$C/res/tasks/$ID/live" n=0 pid
+  mkdir -p "$L/000000" "$L/000001"
+  put "$L/000000/f" base; put "$L/000000/h" del
+  put "$L/000001/f" base; put "$L/000001/g" g1; printf 'A\tg\nD\th\n' > "$L/000001.changes"
+  put "$WS/f" base; put "$WS/h" del
+  AGENT_RESULTS_DIR="$C/res" AGENT_LIVE_INTERVAL=0.1 AGENT_LIVE_DRAIN=20 \
+    "$AGENT" _live-sync "$ID" "$WS" > "$C/out" 2>&1 &
+  pid=$!
+  while [ ! -f "$WS/g" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  sleep 0.3  # let the loop finish removing the applied base
+  has "$WS/g" g1; gone "$WS/h"; gone "$L/000000"; gone "$L/000000.changes"
+  put "$WS/f" mine                                   # user edit between snapshots
+  mkdir -p "$L/.tmp-000002"; put "$L/.tmp-000002/f" v2; put "$L/.tmp-000002/g" g2
+  printf 'M\tf\nM\tg\n' > "$L/000002.changes"; mv "$L/.tmp-000002" "$L/000002"
+  echo 000002 > "$L/DONE"
+  wait "$pid"; RC=$?
+  rc_is 3; has "$WS/f" mine; has "$WS/f.agent-$ID" v2; has "$WS/g" g2
+  gone "$L"; out_has "2 snapshots, 3 applied, 1 conflicts, 0 failed"
+  grep -qF "changed locally too" "$C/res/tasks/$ID/live-sync.log" || bad "log lacks the conflict"
+}
+
+t_C16_live_not_drained() {
+  new_case c16; local L="$C/res/tasks/$ID/live"
+  mkdir -p "$L/000000"                               # no DONE: the orchestrator died
+  AGENT_RESULTS_DIR="$C/res" AGENT_LIVE_INTERVAL=0.1 AGENT_LIVE_DRAIN=1 \
+    "$AGENT" _live-sync "$ID" "$WS" > "$C/out" 2>&1; RC=$?
+  rc_is 4; out_has "did not finish"; [ -d "$L/000000" ] || bad "live/ should be kept"
+}
+
+t_C17_chat_live_and_resume() {
+  new_case c17; local id1 t
+  put "$WS/f.txt" base
+  chat_case live --workspace "$WS"
+  rc_is 0; has "$WS/f.txt" agent; out_has "live sync into $WS: 1 snapshots, 1 applied"
+  grep -q -- "chat prompt.*--live" "$C/args.txt" || bad "chat not called with --live"
+  grep -q -- "stage --task-id" "$C/args.txt" || bad "workspace not staged"
+  id1=$(last_id); t="$C/bin/results/tasks/$id1"
+  has "$t/workspace.path" "$WS"; gone "$t/live"; [ -f "$t/live-sync.log" ] || bad "no live-sync.log"
+  [ -e "$C/bin/results/.incoming" ] && bad "results/.incoming was created"
+  : > "$C/args.txt"
+  chat_case live --resume "$id1"
+  rc_is 0; out_has "resuming $id1 with --workspace $WS"
+  grep -q -- "--resume $id1 .*--live" "$C/args.txt" || bad "--resume/--live not passed"
+  : > "$C/args.txt"
+  chat_case live --no-sync --workspace "$WS"
+  rc_is 0; grep -q -- "--live" "$C/args.txt" && bad "--no-sync chat got --live"
+  run_case clean --resume "../x"; rc_is 2
 }
 
 # ------------------------------------------------------------------ modes

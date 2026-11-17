@@ -6,8 +6,11 @@ Usage:
   orchestrator.py config       print available profiles / policies / providers / models
   orchestrator.py run "<prompt>" [--profile P] [--policy P] [--provider P] [--model M]
                   [--thinking L] [--repo URL] [--input-tar -|FILE]
-  orchestrator.py chat ["<first prompt>"] [same options; --input-tar FILE]
+  orchestrator.py chat ["<first prompt>"] [same options; --input-tar FILE] [--live]
+                  [--resume TASK-ID]
                   interactive pi TUI in a sandbox (needs a TTY)
+  orchestrator.py stage --task-id ID --input-tar -|FILE
+                  extract a tar straight into tasks/<ID>/input/ for a later run/chat --task-id ID
   orchestrator.py review <task-id> [--policy P] [--provider P] [--model M] [--thinking L]
                   new task that re-validates a finished task (profile `review`)
 """
@@ -23,6 +26,7 @@ import hashlib
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -94,6 +98,7 @@ SANDBOX_AGENT_DIR = "/sandbox/.pi/agent"
 SANDBOX_SESSION_DIR = "/sandbox/.pi/sessions"
 SANDBOX_ARTIFACTS = "/sandbox/artifacts"   # working notes + subagent runs, kept for review
 SANDBOX_REVIEW = "/sandbox/review"         # review tasks: material of the task under review
+SANDBOX_PULL = "/sandbox/.pull"            # incremental pull state: <gen>.stamp / <gen>.list
 # `sandbox exec` rejects piped stdin over 4 MiB (OpenShell 0.1.8) and `sandbox upload`
 # needs ssh plus a passwd entry for our uid, so pushes go in chunks below that cap.
 PUSH_CHUNK = 3 * 1024 * 1024
@@ -268,10 +273,13 @@ def save_upload(stream: IO[bytes], length: int, filename: str | None,
     return upload_id
 
 
-def link_tree(src: Path, dest: Path) -> None:
+def link_tree(src: Path, dest: Path, symlinks: bool = True) -> None:
     """Copy a tree using hard links (same volume: instant, no extra disk), falling
     back to real copies. Safe because no step edits files in place: pull_dir swaps
-    in a fresh dir, so input/ (the 3-way merge base) never changes."""
+    in a fresh dir, so input/ (the 3-way merge base) never changes.
+    symlinks=True (default) keeps symlinks as symlinks. Never follow them for trees
+    that came from a sandbox: a link to e.g. /proc/self/environ would copy the
+    orchestrator's secrets into the next sandbox."""
     def link_or_copy(a: str, b: str) -> None:
         if os.path.lexists(b):
             os.unlink(b)  # replace, never write through an existing (linked) file
@@ -279,7 +287,72 @@ def link_tree(src: Path, dest: Path) -> None:
             os.link(a, b)
         except OSError:
             shutil.copy2(a, b)
-    shutil.copytree(src, dest, copy_function=link_or_copy, dirs_exist_ok=True)
+    shutil.copytree(src, dest, symlinks=symlinks, copy_function=link_or_copy, dirs_exist_ok=True)
+
+
+STAGED = ".staged"  # tasks/<id>/.staged: input/ extracted by `stage`, not yet a task
+
+
+def is_staged(task_dir: Path) -> bool:
+    """A dir made by stage_input (or stage_from_dir) that no task has adopted yet."""
+    return ((task_dir / STAGED).is_file() and (task_dir / "input").is_dir()
+            and not (task_dir / "status.json").exists())
+
+
+def _new_stage_dir(task_id: str) -> Path:
+    if not ID_RE.match(task_id or ""):
+        raise TaskError("task id must be 12 lowercase hex chars")
+    task_dir = DATA_DIR / "tasks" / task_id
+    try:
+        task_dir.mkdir(parents=True)
+    except FileExistsError:
+        raise TaskError(f"task {task_id} already exists") from None
+    return task_dir
+
+
+def stage_input(task_id: str, stream: IO[bytes]) -> list[str]:
+    """Extract a tar stream straight into tasks/<id>/input/ (no uploads/ copy) and
+    mark it staged; run/chat --task-id <id> adopt it. Returns the warnings."""
+    task_dir = _new_stage_dir(task_id)
+    warnings: list[str] = []
+    try:
+        safe_extract(stream, task_dir / "input", warnings)
+        (task_dir / STAGED).write_text(json.dumps({"warnings": warnings}))
+    except (tarfile.TarError, OSError, TaskError) as exc:
+        shutil.rmtree(task_dir, ignore_errors=True)
+        raise TaskError(f"bad upload: {exc}") from exc
+    except BaseException:
+        shutil.rmtree(task_dir, ignore_errors=True)
+        raise
+    return warnings
+
+
+def stage_from_dir(task_id: str, src: Path) -> None:
+    """Stage input/ as hard links of a local dir (chat --resume: the previous work/)."""
+    task_dir = _new_stage_dir(task_id)
+    try:
+        if src.is_dir():
+            link_tree(src, task_dir / "input", symlinks=True)
+        else:
+            (task_dir / "input").mkdir()
+        (task_dir / STAGED).write_text(json.dumps({"warnings": []}))
+    except BaseException:
+        shutil.rmtree(task_dir, ignore_errors=True)
+        raise
+
+
+def claim_staged(task_dir: Path) -> list[str] | None:
+    """Adopt a staged dir: returns its warnings, None when it is not (or no longer)
+    staged. Unlinking .staged is the claim, so two adopters cannot both win."""
+    if not is_staged(task_dir):
+        return None
+    try:
+        meta = json.loads((task_dir / STAGED).read_text())
+        (task_dir / STAGED).unlink()
+    except (OSError, ValueError):
+        return None
+    warnings = meta.get("warnings") if isinstance(meta, dict) else None
+    return [str(w) for w in warnings] if isinstance(warnings, list) else []
 
 
 def sandbox_sh(name: str, script: str, data: bytes | None = None, timeout: float | None = None) -> None:
@@ -332,7 +405,13 @@ def push_dir(name: str, src: Path, dest: str = SANDBOX_WORK, exclude: tuple[str,
     return sent
 
 
-PULL_EXCLUDES = (".venv", "node_modules", "__pycache__", ".pytest_cache")  # bulky, regenerable
+# Bulky, regenerable dirs, and .git (the sandbox's own baseline repo, or a --repo clone's):
+# never pulled back, never a changes.txt row at any depth.
+PULL_EXCLUDES = (".venv", "node_modules", "__pycache__", ".pytest_cache", ".git")
+
+
+def excluded_path(p: str) -> bool:
+    return any(part in PULL_EXCLUDES for part in p.split("/"))
 
 
 def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK, log: Path | None = None) -> bool:
@@ -374,11 +453,250 @@ def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK, log: Path | None = 
         print(f"+ pull {name}:{src} failed", file=sys.stderr)
         shutil.rmtree(tmp, ignore_errors=True)
         return False
+    _swap_in(tmp, dest, old)
+    return True
+
+
+def _swap_in(tmp: Path, dest: Path, old: Path) -> None:
     shutil.rmtree(old, ignore_errors=True)
     if dest.exists():
         dest.rename(old)
     tmp.rename(dest)
     shutil.rmtree(old, ignore_errors=True)
+
+
+# ---- incremental workspace pull
+# Sandbox side: generation <gen> = /sandbox/.pull/<gen>.stamp (touched before scanning)
+# + <gen>.list (NUL-separated, sorted ./paths of files, symlinks and dirs, PULL_EXCLUDES
+# pruned). A pull "since S" sends only paths whose ctime is newer than S.stamp (ctime
+# cannot be set by touch / cp -p) or that are missing from S.list (renamed dirs keep
+# their files' ctime). Stdout: "<mode> <list bytes> <changed bytes>\n", the new list,
+# the changed list, then a tar of the changed paths. mode=full when S's state is
+# missing (or S < 0): everything is sent. Only S's and the new gen's files are kept.
+
+def _find_select() -> str:
+    names = " -o ".join(f"-name '{d}'" for d in PULL_EXCLUDES)
+    return f"\\( {names} \\) -prune -o \\( -type f -o -type l -o -type d \\)"
+
+
+def pull_script(src: str, state: str, since: int, emit: bool = True) -> str:
+    sel = _find_select()
+    script = f'''set -u
+W="{src}"; S="{state}"; since={int(since)}; new={int(since) + 1}
+mkdir -p "$S" && cd "$W" || exit 90
+for f in "$S"/*; do
+  case "${{f##*/}}" in "$since.stamp"|"$since.list") ;; *) rm -f "$f" ;; esac
+done
+# Timestamps are coarse (one clock tick): wait a tick so that every change made after
+# the scan below has a ctime strictly newer than this stamp.
+touch "$S/$new.stamp" && sleep 0.05 || exit 91
+find . -mindepth 1 {sel} -print0 | LC_ALL=C sort -z > "$S/$new.list" || exit 92
+'''
+    if not emit:
+        return script
+    return script + f'''mode=full
+if [ "$since" -ge 0 ] && [ -f "$S/$since.stamp" ] && [ -f "$S/$since.list" ]; then
+  mode=incr
+  {{ find . -mindepth 1 {sel} -cnewer "$S/$since.stamp" -print0
+     LC_ALL=C comm -z -13 "$S/$since.list" "$S/$new.list"; }} | LC_ALL=C sort -z -u > "$S/$new.changed" || exit 93
+else
+  cp "$S/$new.list" "$S/$new.changed" || exit 93
+fi
+printf '%s %s %s\\n' "$mode" "$(wc -c < "$S/$new.list")" "$(wc -c < "$S/$new.changed")" || exit 94
+cat "$S/$new.list" "$S/$new.changed" || exit 94
+# GNU tar rc 1 = "some files changed while read": the archive is still complete.
+tar -C "$W" --ignore-failed-read --warning=no-file-changed --no-recursion --null -T "$S/$new.changed" -cf -
+rc=$?; [ $rc -eq 1 ] && rc=0; exit $rc
+'''
+
+
+PULL_LIST_MAX = 256 * 1024 * 1024  # sanity cap on the path lists read into memory
+
+
+class _PullError(Exception):
+    """Incremental pull cannot be applied (bad stream, local state out of sync)."""
+
+
+def _read_exact(f, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = f.read(min(n - len(buf), 1 << 20))
+        if not chunk:
+            raise _PullError("stream ended early")
+        buf += chunk
+    return bytes(buf)
+
+
+def _read_header(f) -> tuple[str, int, int]:
+    line = bytearray()
+    while not line.endswith(b"\n"):
+        c = f.read(1)
+        if not c or len(line) > 200:
+            raise _PullError("no pull header")
+        line += c
+    parts = line.decode("ascii", errors="replace").split()
+    if len(parts) != 3 or parts[0] not in ("incr", "full") or not all(x.isdigit() for x in parts[1:]):
+        raise _PullError(f"bad pull header {bytes(line)[:80]!r}")
+    nlist, nchanged = int(parts[1]), int(parts[2])
+    if nlist > PULL_LIST_MAX or nchanged > PULL_LIST_MAX:
+        raise _PullError("pull lists too large")
+    return parts[0], nlist, nchanged
+
+
+def _list_path(raw: bytes) -> str:
+    """'./a/b' from the sandbox list -> 'a/b'; anything that could escape -> error."""
+    if not raw.startswith(b"./"):
+        raise _PullError(f"bad list entry {raw[:80]!r}")
+    rel = os.fsdecode(raw[2:])
+    if not rel or any(part in ("", ".", "..") for part in rel.split("/")):
+        raise _PullError(f"bad list entry {raw[:80]!r}")
+    return rel
+
+
+def _real_dir(root: Path, rel: str, ok: set[str], create: bool) -> None:
+    """Make sure root/rel is a real directory (no symlink on the way), creating it when
+    `create`; `ok` caches the dirs already checked."""
+    if rel in ok:
+        return
+    _real_dir(root, os.path.dirname(rel), ok, create)
+    p = root / rel
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        if not create:
+            raise _PullError(f"{rel}: missing in the previous pull") from None
+        os.mkdir(p)
+    else:
+        if not stat.S_ISDIR(st.st_mode):
+            raise _PullError(f"{rel}: not a directory")
+    ok.add(rel)
+
+
+def _link_unchanged(prev: Path, tmp: Path, listing: bytes, changed: bytes) -> int:
+    """Fill tmp (which holds the extracted changed paths) with hard links of every
+    listed path that did not change, taken from the previous pull. Returns the number
+    of paths reused. Raises _PullError when prev does not match the sandbox's state."""
+    changed_set = set(changed.split(b"\0"))
+    tmp_ok, prev_ok = {""}, {""}
+    reused = 0
+    for raw in listing.split(b"\0"):
+        if not raw or raw in changed_set:
+            continue  # changed: extracted from the tar (or unreadable there: skipped, as in a full pull)
+        rel = _list_path(raw)
+        parent = os.path.dirname(rel)
+        _real_dir(tmp, parent, tmp_ok, create=True)
+        _real_dir(prev, parent, prev_ok, create=False)
+        src, dst = prev / rel, tmp / rel
+        try:
+            st = os.lstat(src)
+        except FileNotFoundError:
+            raise _PullError(f"{rel}: missing in the previous pull") from None
+        if os.path.lexists(dst):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            os.mkdir(dst)
+            tmp_ok.add(rel)
+        elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            try:
+                os.link(src, dst, follow_symlinks=False)  # new name for the same inode, no write
+            except OSError:
+                if stat.S_ISLNK(st.st_mode):
+                    os.symlink(os.readlink(src), dst)
+                else:
+                    shutil.copy2(src, dst, follow_symlinks=False)
+        else:
+            continue
+        reused += 1
+    return reused
+
+
+def _pull_gen(name: str, dest: Path, since: int, log: Path | None) -> int | None:
+    """One pull since generation `since` (-1 = full). Returns the new generation, or
+    None on failure (dest untouched)."""
+    old = dest.with_name(f".{dest.name}.old")
+    if not dest.exists() and old.exists():  # a previous pull died between the two renames
+        old.rename(dest)
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    script = pull_script(SANDBOX_WORK, SANDBOX_PULL, since)
+    ok, mode, listing, changed, why = False, "full", b"", b"", ""
+    with (open(log, "ab") if log else tempfile.TemporaryFile()) as errf:
+        # bufsize=0: no read-ahead, so tar gets the stream right after the lists.
+        exp = subprocess.Popen(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--", "sh", "-c", script],
+                               stdout=subprocess.PIPE, stderr=errf, bufsize=0)
+        watchdog = threading.Timer(XFER_TIMEOUT, exp.kill)  # bounds the header/list reads too
+        watchdog.start()
+        try:
+            mode, nlist, nchanged = _read_header(exp.stdout)
+            listing, changed = _read_exact(exp.stdout, nlist), _read_exact(exp.stdout, nchanged)
+            untar = subprocess.run(["tar", "-C", str(tmp), "--no-same-owner", "-xf", "-"],
+                                   stdin=exp.stdout, stderr=errf, check=False, timeout=XFER_TIMEOUT)
+            exp.stdout.close()
+            exp.wait(timeout=OP_TIMEOUT)
+            ok = exp.returncode == 0 and untar.returncode == 0
+            if ok and mode == "incr":
+                n = _link_unchanged(dest, tmp, listing, changed)
+                print(f"+ pull {name}: {changed.count(0)} changed path(s), {n} reused", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            why = f"pull {name}:{SANDBOX_WORK} timed out\n"
+            ok = False
+        except (_PullError, OSError) as exc:
+            why = f"pull {name}:{SANDBOX_WORK} (since {since}): {exc}\n"
+            ok = False
+        finally:
+            watchdog.cancel()
+            if exp.poll() is None:
+                exp.kill()
+            exp.wait()
+            if not exp.stdout.closed:
+                exp.stdout.close()
+        if why:
+            errf.write(why.encode(errors="replace"))
+        if not ok and not log:
+            errf.seek(0)
+            sys.stderr.write(errf.read()[-2000:].decode(errors="replace"))
+    if not ok:
+        print(f"+ pull {name}:{SANDBOX_WORK} (since {since}) failed", file=sys.stderr)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
+    _swap_in(tmp, dest, old)
+    return since + 1
+
+
+PULL_STATE = ".pull-gen"  # tasks/<id>/.pull-gen: {"sandbox": name, "gen": last applied gen}
+
+
+def _read_pull_gen(state: Path, name: str) -> int:
+    try:
+        st = json.loads(state.read_text())
+        gen = st.get("gen") if isinstance(st, dict) and st.get("sandbox") == name else None
+        return gen if isinstance(gen, int) and gen >= 0 else -1
+    except (OSError, ValueError):
+        return -1
+
+
+def _write_pull_gen(state: Path, name: str, gen: int) -> None:
+    tmp = state.with_name(f"{state.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps({"sandbox": name, "gen": gen}))
+    tmp.replace(state)
+
+
+def pull_work(name: str, task_dir: Path, log: Path | None = None) -> bool:
+    """Mirror /sandbox/work into task_dir/work, transferring only what changed since
+    the last applied generation; unchanged files are hard links of the previous pull
+    (so they keep sharing inodes with input/). Any problem falls back to a full pull.
+    Returns False when even that failed (work/ then left untouched)."""
+    dest, state = task_dir / "work", task_dir / PULL_STATE
+    since = _read_pull_gen(state, name) if dest.is_dir() else -1
+    gen = _pull_gen(name, dest, since, log) if since >= 0 else None
+    if gen is None:
+        if since >= 0:
+            print(f"+ pull {name}: incremental pull failed, falling back to a full pull", file=sys.stderr)
+        gen = _pull_gen(name, dest, -1, log)
+    if gen is None:
+        return False
+    _write_pull_gen(state, name, gen)
     return True
 
 
@@ -419,22 +737,86 @@ def valid_change_path(p: str) -> bool:
     return True
 
 
+def change_rows(before_dir: Path, after_dir: Path) -> tuple[list[tuple[str, str]], list[str], dict, dict]:
+    """Rows ('A'|'M'|'D', path) turning before_dir into after_dir, sorted by path.
+    Paths under PULL_EXCLUDES (.git, caches) are never rows; paths failing
+    valid_change_path are dropped and returned as repr() in `skipped`.
+    Returns (rows, skipped, before files, after files)."""
+    before, after = tree_files(before_dir), tree_files(after_dir)
+    rows = [("A", p) for p in sorted(after.keys() - before.keys())]
+    rows += [("M", p) for p in sorted(before.keys() & after.keys()) if not same_file(before[p], after[p])]
+    rows += [("D", p) for p in sorted(before.keys() - after.keys())]
+    rows = [r for r in rows if not excluded_path(r[1])]
+    skipped = [repr(p) for _, p in rows if not valid_change_path(p)]
+    rows = sorted((r for r in rows if valid_change_path(r[1])), key=lambda r: r[1])
+    return rows, skipped, before, after
+
+
+def format_rows(rows: list[tuple[str, str]]) -> str:
+    return "".join(f"{op}\t{p}\n" for op, p in rows)
+
+
 def write_changes(task_dir: Path) -> tuple[dict, list[str]]:
     """Compare input/ (before) with work/ (after). Writes changes.txt as
     'A|M|D<TAB>path' lines (read by the ./agent sync step) and changes.patch
     (unified diff, for review). Returns (counts, skipped paths as repr())."""
-    before, after = tree_files(task_dir / "input"), tree_files(task_dir / "work")
-    rows = [("A", p) for p in sorted(after.keys() - before.keys())]
-    rows += [("M", p) for p in sorted(before.keys() & after.keys()) if not same_file(before[p], after[p])]
-    rows += [("D", p) for p in sorted(before.keys() - after.keys())
-             if not any(part in PULL_EXCLUDES for part in p.split("/"))]
-    skipped = [repr(p) for _, p in rows if not valid_change_path(p)]
-    rows = sorted((r for r in rows if valid_change_path(r[1])), key=lambda r: r[1])
+    rows, skipped, before, after = change_rows(task_dir / "input", task_dir / "work")
     if skipped:
         print(f"+ changes: skipped {len(skipped)} unsafe path(s): {', '.join(skipped[:5])}", file=sys.stderr)
-    (task_dir / "changes.txt").write_text("".join(f"{op}\t{p}\n" for op, p in rows), encoding="utf-8")
+    (task_dir / "changes.txt").write_text(format_rows(rows), encoding="utf-8")
     write_patch(task_dir / "changes.patch", rows, before, after)
     return {k: sum(1 for op, _ in rows if op == k) for k in ("A", "M", "D")}, skipped
+
+
+class LiveSnapshots:
+    """tasks/<id>/live/ for `chat --live` (applied to --workspace by ./agent while the
+    chat runs): 000000/ = input/, then <seq>.changes (rows from snapshot seq-1 to
+    work/) followed by <seq>/ = hard-link snapshot of work/ (a dir's existence means
+    its .changes is complete), and DONE = the final seq at chat end. Snapshots are
+    never deleted here: the wrapper removes the ones it applied."""
+
+    def __init__(self, task_dir: Path):
+        self.dir = task_dir / "live"
+        self.seq = 0
+        self.started = False
+
+    def _publish(self, seq: int, src: Path, rows: list[tuple[str, str]] | None) -> None:
+        name = f"{seq:06d}"
+        if rows is not None:
+            tmpc = self.dir / f".tmp-{name}.changes"
+            tmpc.write_text(format_rows(rows), encoding="utf-8")
+            tmpc.replace(self.dir / f"{name}.changes")
+        tmpd = self.dir / f".tmp-{name}"
+        shutil.rmtree(tmpd, ignore_errors=True)
+        link_tree(src, tmpd, symlinks=True)
+        tmpd.rename(self.dir / name)
+
+    def start(self, input_dir: Path) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        if not (self.dir / "000000").is_dir():
+            self._publish(0, input_dir, None)
+        self.started = True
+
+    def snapshot(self, work: Path) -> bool:
+        """New snapshot when work/ differs from the latest one. Returns True if made."""
+        if not self.started or not work.is_dir():
+            return False
+        rows, _, _, _ = change_rows(self.dir / f"{self.seq:06d}", work)
+        if not rows:
+            return False
+        self._publish(self.seq + 1, work, rows)
+        self.seq += 1
+        return True
+
+    def done(self) -> None:
+        """Best effort, never raises (also runs on failure/interrupt)."""
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.dir / ".tmp-DONE"
+            tmp.write_text(f"{self.seq:06d}\n")
+            tmp.replace(self.dir / "DONE")
+        except OSError as exc:
+            print(f"warning: writing {self.dir}/DONE failed: {exc}", file=sys.stderr)
 
 
 def _text_lines(f: Path | None) -> list[str] | None:
@@ -483,16 +865,24 @@ def new_task(prompt: str, opts: dict, repo: str | None = None, upload_id: str | 
         raise TaskError("task id must be 12 lowercase hex chars")
     task_id = task_id or uuid.uuid4().hex[:12]
     task_dir = DATA_DIR / "tasks" / task_id
-    if task_dir.exists():
-        raise TaskError(f"task {task_id} already exists")
     staged = task_dir / "input"
-    staged.mkdir(parents=True)
+    warnings = None
+    if task_dir.exists():
+        # A dir made by `stage` (input/ already extracted) is adopted, anything else is taken.
+        if upload_id and is_staged(task_dir):
+            raise TaskError(f"task {task_id} already has staged input; upload_id not allowed")
+        warnings = claim_staged(task_dir)
+        if warnings is None:
+            raise TaskError(f"task {task_id} already exists")
+    else:
+        staged.mkdir(parents=True)
     if upload_id:
         link_tree(DATA_DIR / "uploads" / upload_id, staged)
     (task_dir / "prompt.txt").write_text(prompt)  # status.json keeps only the first 500 chars
     write_status(task_dir, {"id": task_id, "mode": mode, "status": "queued", "prompt": prompt[:500],
                             "repo": repo, "upload_id": upload_id, **opts, "created": time.time(),
-                            "owner": owner_marker()})
+                            "owner": owner_marker(),
+                            **({"upload_warnings": warnings} if warnings else {})})
     return task_id
 
 
@@ -537,9 +927,27 @@ def build_harness(profile: str, dest: Path) -> None:
                   file=sys.stderr)
 
 
+GIT_BASELINE = (
+    f'mkdir -p "{SANDBOX_WORK}" && cd "{SANDBOX_WORK}" || exit 1\n'
+    '[ -e .git ] && exit 0  # the workspace brought its own repo: leave it alone\n'
+    'git init -q && git config user.name tqt-agent && git config user.email agent@sandbox.invalid &&\n'
+    'git -c core.hooksPath=/dev/null add -A -f &&\n'
+    'git -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -q --no-verify --allow-empty'
+    ' -m "workspace snapshot (before task)"\n')
+
+
+def _warn(task_dir: Path, msg: str) -> None:
+    print(f"warning: {msg}", file=sys.stderr)
+    with open(task_dir / "stderr.log", "a") as f:
+        f.write(f"warning: {msg}\n")
+
+
 def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None,
-                    review_src: Path | None = None) -> None:
-    """Create the sandbox and push harness + workspace (+ review material) into it."""
+                    review_src: Path | None = None, session_src: Path | None = None) -> None:
+    """Create the sandbox and push harness + workspace (+ review material, + the pi
+    session to continue) into it. The workspace becomes a git repo whose first commit
+    is the uploaded snapshot, and pull generation 0 (= input/) is recorded so the
+    first pull already transfers only what the agent changed."""
     staged = task_dir / "input"
     if repo:  # clone on the orchestrator side so the sandbox needs no GitHub egress
         sh("git", "clone", "--depth", "1", repo, str(staged / "repo"))
@@ -555,25 +963,42 @@ def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None,
     sandbox_sh(name, f'mkdir -p "{SANDBOX_ARTIFACTS}" "{SANDBOX_SESSION_DIR}"')
     if review_src is not None:
         push_dir(name, review_src, SANDBOX_REVIEW)
+    if session_src is not None and session_src.is_dir() and any(session_src.iterdir()):
+        push_dir(name, session_src, SANDBOX_SESSION_DIR)
     if any(staged.iterdir()):
         push_dir(name, staged)
-    link_tree(staged, task_dir / "work")  # work/ starts equal to input/
+    try:  # agents use git status / git diff; never fatal
+        sandbox_sh(name, GIT_BASELINE, timeout=XFER_TIMEOUT)
+    except RuntimeError as exc:
+        _warn(task_dir, f"git baseline of the workspace failed: {exc}")
+    (task_dir / PULL_STATE).unlink(missing_ok=True)
+    try:
+        sandbox_sh(name, pull_script(SANDBOX_WORK, SANDBOX_PULL, -1, emit=False), timeout=XFER_TIMEOUT)
+        baseline = True
+    except RuntimeError as exc:
+        _warn(task_dir, f"pull baseline failed (first pull will be a full one): {exc}")
+        baseline = False
+    link_tree(staged, task_dir / "work", symlinks=True)  # work/ starts equal to input/
+    if baseline:
+        _write_pull_gen(task_dir / PULL_STATE, name, 0)
 
 
 def pull_results(name: str, task_dir: Path) -> bool:
     """Workspace, working notes/subagent runs and pi session back into task_dir.
     tar warnings (skipped files) go to the task's stderr.log."""
     log = task_dir / "stderr.log"
-    synced = pull_dir(name, task_dir / "work", log=log)
+    synced = pull_work(name, task_dir, log=log)
     pull_dir(name, task_dir / "artifacts", SANDBOX_ARTIFACTS, log=log)
     pull_dir(name, task_dir / "session", SANDBOX_SESSION_DIR, log=log)
     return synced
 
 
-def pi_args(opts: dict) -> list[str]:
+def pi_args(opts: dict, resume: bool = False) -> list[str]:
     args = ["pi", "--provider", PROVIDERS[opts["provider"]]["pi"], "--model", opts["model"]]
     if opts.get("thinking"):
         args += ["--thinking", opts["thinking"]]
+    if resume:  # pi 1.5.2: "Continue the most recent session for the current directory"
+        args.append("--continue")
     return args
 
 
@@ -671,7 +1096,8 @@ def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None,
                 prepare_sandbox(name, task_dir, opts, repo, review_src)
                 pi = pi_args(opts) + ["--mode", "json", "--session-dir", SANDBOX_SESSION_DIR]
                 t0 = time.monotonic()
-                with open(task_dir / "events.jsonl", "w") as events, open(task_dir / "stderr.log", "w") as err:
+                with open(task_dir / "events.jsonl", "w") as events, \
+                        open(task_dir / "stderr.log", "a") as err:  # keeps prepare_sandbox warnings
                     try:
                         rc = sh("openshell", "sandbox", "exec", "-n", name, "--workdir", SANDBOX_WORK,
                                 "--timeout", str(TIMEOUT), *PI_ENV, "--", *pi, prompt,
@@ -701,14 +1127,27 @@ def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None,
     return update_status(task_dir, **result, finished=time.time())
 
 
-def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "") -> dict:
+def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "",
+              live: bool = False, resume_from: Path | None = None) -> dict:
     """Interactive pi TUI inside the sandbox, attached to this process's terminal.
-    results/tasks/<id>/work mirrors /sandbox/work every CHAT_SYNC_SECONDS and at exit;
-    the session JSONL is pulled when pi exits."""
+    results/tasks/<id>/work and session/ mirror the sandbox every CHAT_SYNC_SECONDS
+    and at exit. live=True also keeps live/ snapshots (LiveSnapshots) for the
+    wrapper. resume_from = a previous task dir whose pi session is continued."""
     if not sys.stdin.isatty():
         raise TaskError("chat needs a terminal (use `docker compose exec`, without -T)")
     task_dir = DATA_DIR / "tasks" / task_id
     name = f"chat-{task_id}"
+    log = task_dir / "stderr.log"
+    snaps = LiveSnapshots(task_dir) if live else None
+    try:
+        return _chat(task_dir, name, log, opts, repo, prompt, snaps, resume_from)
+    finally:
+        if snaps is not None:
+            snaps.done()  # also on failure / interrupt, so the wrapper's loop ends
+
+
+def _chat(task_dir: Path, name: str, log: Path, opts: dict, repo: str | None, prompt: str,
+          snaps: LiveSnapshots | None, resume_from: Path | None) -> dict:
     update_status(task_dir, status="queued", owner=owner_marker())
     result: dict = {}
     try:
@@ -719,14 +1158,17 @@ def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "
             with sandbox_session(name, task_dir):
                 print(f"Preparing sandbox (profile={opts['profile']} policy={opts['policy']} "
                       f"provider={opts['provider']} model={opts['model']})...", file=sys.stderr)
-                prepare_sandbox(name, task_dir, opts, repo)
-                pi = pi_args(opts) + ["--session-dir", SANDBOX_SESSION_DIR]
+                prepare_sandbox(name, task_dir, opts, repo,
+                                session_src=resume_from / "session" if resume_from else None)
+                if snaps is not None:
+                    snaps.start(task_dir / "input")  # after a --repo clone: it is part of the base
+                pi = pi_args(opts, resume=resume_from is not None) + ["--session-dir", SANDBOX_SESSION_DIR]
                 if prompt:
                     pi.append(prompt)
                 term = [a for kv in (f"TERM={os.environ.get('TERM', 'xterm-256color')}",
                                      f"COLORTERM={os.environ.get('COLORTERM', 'truecolor')}")
                         for a in ("--env", kv)]
-                # Keep results/tasks/<id>/work mirrored with /sandbox/work while the TUI runs.
+                # Keep results/tasks/<id>/work + session mirrored while the TUI runs.
                 stop = threading.Event()
 
                 def mirror() -> None:
@@ -734,7 +1176,13 @@ def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "
                     delay = CHAT_SYNC_SECONDS
                     while not stop.wait(delay):
                         t0 = time.monotonic()
-                        pull_dir(name, task_dir / "work", log=task_dir / "stderr.log")
+                        try:  # never print here: pi's TUI owns the terminal
+                            if pull_work(name, task_dir, log=log) and snaps is not None:
+                                snaps.snapshot(task_dir / "work")
+                            pull_dir(name, task_dir / "session", SANDBOX_SESSION_DIR, log=log)
+                        except Exception as exc:  # noqa: BLE001 - keep mirroring
+                            with open(log, "a") as f:
+                                f.write(f"mirror: {type(exc).__name__}: {exc}\n")
                         delay = max(CHAT_SYNC_SECONDS, 4 * (time.monotonic() - t0))
 
                 syncer = threading.Thread(target=mirror, daemon=True)
@@ -750,6 +1198,11 @@ def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "
                         syncer.join()
                 print("\nSaving workspace and session...", file=sys.stderr)
                 synced = pull_results(name, task_dir)
+        if snaps is not None:
+            try:
+                snaps.snapshot(task_dir / "work")
+            except Exception as exc:  # noqa: BLE001 - the chat result still counts
+                _warn(task_dir, f"final live snapshot failed: {exc}")
         changes, skipped = write_changes(task_dir)
         result.update(status="done" if proc.returncode == 0 and synced else "failed",
                       exit_code=proc.returncode, changes=changes,
@@ -764,6 +1217,35 @@ def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "
         update_status(task_dir, **result, finished=time.time())
         raise
     return update_status(task_dir, **result, finished=time.time())
+
+
+RESUME_OPTIONS = ("profile", "policy", "provider", "model", "thinking")
+
+
+def resume_source(task_id: str) -> tuple[Path, dict]:
+    """(task dir, status) of a finished chat/run whose pi session can be continued."""
+    if not ID_RE.match(task_id or ""):
+        raise TaskError("task id must be 12 lowercase hex chars")
+    src = DATA_DIR / "tasks" / task_id
+    if not (src / "status.json").exists():
+        raise TaskError(f"unknown task {task_id}")
+    st = read_status(src)
+    if st.get("mode") not in ("chat", "run"):
+        raise TaskError(f"task {task_id} is a {st.get('mode')} task; only chat/run can be resumed")
+    if st.get("status") in ("queued", "running"):
+        raise TaskError(f"task {task_id} is still {st['status']}")
+    if not (src / "session").is_dir():
+        raise TaskError(f"task {task_id} has no saved session to continue")
+    return src, st
+
+
+def inherit_options(given: dict, prev: dict) -> dict:
+    """Options not given (None) default to the resumed task's. The model is inherited
+    only while the provider stays the same (another backend has other model ids)."""
+    out = {k: given.get(k) if given.get(k) is not None else prev.get(k) for k in RESUME_OPTIONS}
+    if given.get("model") is None and out["provider"] != prev.get("provider"):
+        out["model"] = None
+    return out
 
 
 def count_subagent_runs(task_dir: Path) -> int:
@@ -962,6 +1444,14 @@ def sweep_stale(now: float | None = None) -> list[Path]:
                 removed.append(item)
             except OSError as exc:
                 print(f"warning: sweep {item}: {exc}", file=sys.stderr)
+    # `stage` output that no run/chat adopted (wrapper killed in between).
+    for d in (DATA_DIR / "tasks").glob("*") if (DATA_DIR / "tasks").is_dir() else []:
+        try:
+            if ID_RE.match(d.name) and is_staged(d) and (d / STAGED).stat().st_mtime < cutoff:
+                shutil.rmtree(d)
+                removed.append(d)
+        except OSError as exc:
+            print(f"warning: sweep {d}: {exc}", file=sys.stderr)
     return removed
 
 
@@ -1137,6 +1627,15 @@ def _exit_on_signal(signum: int, _frame) -> None:
     raise SystemExit(128 + signum)
 
 
+def _open_input(path: str) -> IO[bytes]:
+    if path == "-":
+        return sys.stdin.buffer
+    try:
+        return open(path, "rb")
+    except OSError as exc:
+        raise TaskError(f"cannot read {path}: {exc}") from None
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1153,7 +1652,17 @@ def main() -> None:
         r.add_argument("--thinking")
         r.add_argument("--repo")
         r.add_argument("--input-tar", help="tar of input files: a path, or '-' for stdin (run only)")
-        r.add_argument("--task-id", help="12 hex chars; lets the CLI wrapper find the task afterwards")
+        r.add_argument("--task-id", help="12 hex chars; lets the CLI wrapper find the task afterwards; "
+                                         "adopts input staged by `stage --task-id`")
+        if cmd_name == "chat":
+            r.add_argument("--live", action="store_true",
+                           help="keep live/ snapshots of the workspace for the wrapper's live sync")
+            r.add_argument("--resume", metavar="TASK_ID",
+                           help="continue the pi session of a finished chat/run (its options and, "
+                                "unless input is staged, its work/ by default)")
+    r = sub.add_parser("stage", help="extract a tar into tasks/<id>/input/ for a later run/chat --task-id")
+    r.add_argument("--task-id", required=True)
+    r.add_argument("--input-tar", required=True, help="a path, or '-' for stdin")
     r = sub.add_parser("review", help="re-validate a finished task in a new sandbox")
     r.add_argument("task", help="id of the task to review")
     r.add_argument("--profile", default=REVIEW_PROFILE)
@@ -1165,6 +1674,15 @@ def main() -> None:
     a = p.parse_args()
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _exit_on_signal)
+    if a.cmd == "stage":  # local only: no gateway needed
+        try:
+            with _open_input(a.input_tar) as src:
+                warnings = stage_input(a.task_id, src)
+        except TaskError as exc:
+            sys.exit(f"error: {exc}")
+        for w in warnings:
+            print(f"warning: {w}", file=sys.stderr)
+        sys.exit(0)
     ensure_gateway()  # CLI registration is cheap and idempotent; not persisted
 
     if a.cmd == "setup":
@@ -1183,30 +1701,48 @@ def main() -> None:
         print(json.dumps(st, indent=2, ensure_ascii=False))
         sys.exit(0 if st["status"] == "done" and st.get("verdict") == "PASS" else 1)
     elif a.cmd in ("run", "chat"):
+        resume = getattr(a, "resume", None)
+        resume_dir = None
         try:
-            opts = resolve_options(a.profile, a.policy, a.model, a.thinking, a.provider)
-            upload_id, warnings = None, []
-            if a.input_tar:
+            given = {k: getattr(a, k) for k in RESUME_OPTIONS}
+            if resume:
+                resume_dir, prev = resume_source(resume)
+                given = inherit_options(given, prev)
+            opts = resolve_options(given["profile"], given["policy"], given["model"], given["thinking"],
+                                   given["provider"])
+            if a.cmd == "run" and not a.prompt.strip():
+                raise TaskError("prompt is empty")
+            if a.task_id is not None and not ID_RE.match(a.task_id):
+                raise TaskError("task id must be 12 lowercase hex chars")
+            task_id = a.task_id or uuid.uuid4().hex[:12]
+            task_dir = DATA_DIR / "tasks" / task_id
+            staged_here = False
+            if a.input_tar:  # straight into tasks/<id>/input/, no uploads/ copy
                 if a.input_tar == "-" and a.cmd == "chat":
                     raise TaskError("chat needs the terminal on stdin; pass --input-tar <path>")
-                src = sys.stdin.buffer if a.input_tar == "-" else open(a.input_tar, "rb")
-                with src:
-                    upload_id = save_upload(src, 0, None, warnings)
-            try:
-                task_id = new_task(a.prompt, opts, a.repo, upload_id, mode=a.cmd, task_id=a.task_id)
-            finally:
-                # Staged into input/ by hard links: this upload copy is never reused.
-                if upload_id:
-                    shutil.rmtree(DATA_DIR / "uploads" / upload_id, ignore_errors=True)
-            if warnings:
+                with _open_input(a.input_tar) as src:
+                    warnings = stage_input(task_id, src)
+                staged_here = True
                 for w in warnings:
                     print(f"warning: {w}", file=sys.stderr)
-                update_status(DATA_DIR / "tasks" / task_id, upload_warnings=warnings)
+            elif resume_dir is not None and not is_staged(task_dir):
+                stage_from_dir(task_id, resume_dir / "work")  # continue with the files it ended with
+                staged_here = True
+            try:
+                new_task(a.prompt, opts, a.repo, None, mode=a.cmd, task_id=task_id)
+            except BaseException:
+                if staged_here:
+                    shutil.rmtree(task_dir, ignore_errors=True)
+                raise
+            if resume:
+                update_status(task_dir, resumed_from=resume)
         except TaskError as exc:
             sys.exit(f"error: {exc}")
         if a.cmd == "chat":
+            if resume:
+                print(f"resuming chat {resume} as {task_id}", file=sys.stderr)
             try:
-                st = chat_task(task_id, opts, a.repo, a.prompt)
+                st = chat_task(task_id, opts, a.repo, a.prompt, live=a.live, resume_from=resume_dir)
             except TaskError as exc:
                 sys.exit(f"error: {exc}")
             print(f"\nchat {task_id}: {st['status']} - workspace: results/tasks/{task_id}/work/ "

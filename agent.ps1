@@ -2,9 +2,14 @@
 #
 #   .\agent.bat run "<prompt>" [options]          run a task and wait for it
 #   .\agent.bat chat ["<first prompt>"] [options]  interactive pi TUI in a sandbox
-#       --workspace DIR     contents of DIR become the workspace (/sandbox/work);
-#                           the agent's changes are synced back into DIR at the end
+#       --workspace DIR     contents of DIR become the workspace (/sandbox/work, a git repo
+#                           whose first commit is the upload); the agent's changes are synced
+#                           back into DIR: at the end (run) or every few seconds while
+#                           chatting (chat; log: results\tasks\<id>\live-sync.log)
 #       --no-sync           do not write changes back into --workspace
+#       --resume TASK-ID    continue an earlier chat (its conversation, and its files unless
+#                           --workspace is given); --workspace defaults to the folder TASK-ID
+#                           ran against, when it still exists
 #       --all-files         upload the whole --workspace; default for a git repo is
 #                           only files git does not ignore (tracked + untracked)
 #       --input PATH        copy a file or dir into the workspace (repeatable, never synced back;
@@ -26,7 +31,8 @@
 #   .\agent.bat shell                        shell in the orchestrator container
 #
 # Per task: results\tasks\<id>\input (before), work (after = /sandbox/work), changes.txt,
-#   changes.patch, artifacts\ (notes, subagents\), session\ (pi session JSONL)
+#   changes.patch, artifacts\ (notes, subagents\), session\ (pi session JSONL),
+#   workspace.path (the --workspace folder, used by --resume)
 #
 # Exit codes (run, chat, sync): the task's exit code when it is non-zero (1 = task failed);
 #   otherwise 0 = done and synced cleanly, 3 = synced with conflicts (<file>.agent-<id>
@@ -140,31 +146,33 @@ function Copy-Safe([string]$src, [string]$dst) {
     } catch { Note "  !! $($_.Exception.Message)"; return $false }
 }
 
-# 3-way merge using <results>\tasks\<id>\input as the common base:
+# Sync-Apply <base> <new> <rows-file> <dir> <id> [skip]: 3-way merge of the agent's changes
+# (<rows-file>, changes.txt format, from <base> to <new>) into <dir>, <base> being the common base:
 #   agent changed a file you did not touch   -> written into <dir>
 #   agent deleted a file you did not touch   -> deleted from <dir> (emptied dirs the agent
 #                                               removed are removed too)
 #   you also changed it while the agent ran  -> yours kept; agent's copy saved as <file>.agent-<id>
 #   you deleted a file the agent modified    -> not recreated; agent's copy as <file>.agent-<id>
 # Top-level names in $Skip (the --input paths) are never written into <dir>.
-# changes.txt is not trusted: rows that break the contract or do not match input\ and
-# work\ are refused, and nothing is written or deleted outside <dir> or through a link.
-# Returns 0 = clean, 3 = conflicts, 4 = failures. Same semantics as sync_back in ./agent.
-function Sync-Back([string]$Id, [string]$Dir, [string[]]$Skip = @(), [string]$ResultsDir = '') {
+# The rows are not trusted: rows that break the contract, have a .git path component or do
+# not match <base> and <new> are refused, and nothing is written or deleted outside <dir>
+# or through a link.
+# Returns 0 = clean, 3 = conflicts, 4 = failures. Same semantics as _sync_apply in ./agent.
+# Sets $script:saOk / saConf / saFail (counts) for callers that aggregate several runs.
+function Sync-Apply([string]$BaseDir, [string]$NewDir, [string]$RowsFile, [string]$Dir, [string]$Id, [string[]]$Skip = @()) {
+    $script:saOk = 0; $script:saConf = 0; $script:saFail = 1
     if ($Id -cnotmatch '^[A-Za-z0-9_-]+$') { Note "agent: sync: bad task id '$Id'"; return 4 }
-    # .NET resolves relative paths against the process cwd, not the PowerShell location.
-    if ($ResultsDir) { $ResultsDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResultsDir) }
-    $t = if ($ResultsDir) { Join-Path (Join-Path $ResultsDir 'tasks') $Id } else { Get-TaskDir $Id }
-    $changes = Join-Path $t 'changes.txt'
+    $changes = $RowsFile
     if (-not (Test-Path -LiteralPath $changes -PathType Leaf)) {
-        Note "agent: no changes.txt for task $Id (task failed early?), nothing synced"; return 4
+        Note "agent: sync: no $changes, nothing synced"; return 4
     }
     if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { Note "agent: sync: '$Dir' is not a directory"; return 4 }
-    $work = Join-Path $t 'work'; $input0 = Join-Path $t 'input'
+    $work = $NewDir; $input0 = $BaseDir
+    $rl = Split-Path -Leaf $RowsFile; $bl = (Split-Path -Leaf $BaseDir) + '/'; $nl = (Split-Path -Leaf $NewDir) + '/'
     $dirFull = [IO.Path]::GetFullPath($Dir).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-    $script:sbOk = 0; $script:sbConf = 0; $script:sbFail = 0; $skipped = 0
-    function SbFail([string]$m) { Note "  !! $m"; $script:sbFail++ }
-    function SbConf([string]$m) { Note "  ! $m"; $script:sbConf++ }
+    $script:saOk = 0; $script:saConf = 0; $script:saFail = 0; $skipped = 0
+    function SbFail([string]$m) { Note "  !! $m"; $script:saFail++ }
+    function SbConf([string]$m) { Note "  ! $m"; $script:saConf++ }
 
     # Pass 0: parse + validate. Split on LF only (ReadAllLines would also split on CR).
     $dels = New-Object System.Collections.Generic.List[string]
@@ -176,14 +184,15 @@ function Sync-Back([string]$Id, [string]$Dir, [string[]]$Skip = @(), [string]$Re
     foreach ($line in $lines) {
         $row++
         $tab = $line.IndexOf("`t")
-        if ($tab -lt 0) { SbFail "changes.txt row $row refused: no TAB"; continue }
+        if ($tab -lt 0) { SbFail "${rl} row $row refused: no TAB"; continue }
         $op = $line.Substring(0, $tab); $rel = $line.Substring($tab + 1)
-        if ($op -cne 'A' -and $op -cne 'M' -and $op -cne 'D') { SbFail "changes.txt row $row refused: bad op '$op'"; continue }
+        if ($op -cne 'A' -and $op -cne 'M' -and $op -cne 'D') { SbFail "${rl} row $row refused: bad op '$op'"; continue }
         $why = Get-BadPathReason $rel
-        if ($why) { SbFail "changes.txt row $row refused: $why"; continue }
+        if ($why) { SbFail "${rl} row $row refused: $why"; continue }
         if (-not ([IO.Path]::GetFullPath((Join-Rel $Dir $rel))).StartsWith($dirFull)) {
-            SbFail "changes.txt row $row refused: resolves outside $Dir"; continue
+            SbFail "${rl} row $row refused: resolves outside $Dir"; continue
         }
+        if ($rel.Split('/') -contains '.git') { SbFail "${rl} row $row refused: .git path component"; continue }
         if ($Skip -ccontains $rel.Split('/')[0]) { $skipped++; continue }
         if ($op -ceq 'D') { $dels.Add($rel) } else { $puts.Add([string[]]@($op, $rel)) }
     }
@@ -191,8 +200,8 @@ function Sync-Back([string]$Id, [string]$Dir, [string[]]$Skip = @(), [string]$Re
     # Pass 1: deletions (first, so dir <-> file type swaps work).
     foreach ($rel in $dels) {
         $dst = Join-Rel $Dir $rel; $new = Join-Rel $work $rel; $base = Join-Rel $input0 $rel
-        if ((Get-ParentState $input0 $rel) -ne 0 -or -not (Test-RegularFile $base)) { SbFail "D $rel refused: not a file in input/"; continue }
-        if (Test-RegularFile $new) { SbFail "D $rel refused: still a file in work/"; continue }
+        if ((Get-ParentState $input0 $rel) -ne 0 -or -not (Test-RegularFile $base)) { SbFail "D $rel refused: not a file in $bl"; continue }
+        if (Test-RegularFile $new) { SbFail "D $rel refused: still a file in $nl"; continue }
         $ps = Get-ParentState $Dir $rel
         if ($ps -eq 1) { SbFail "D $rel refused: a parent directory is a symlink"; continue }
         if ($ps -eq 2) { continue }
@@ -202,7 +211,7 @@ function Sync-Back([string]$Id, [string]$Dir, [string[]]$Skip = @(), [string]$Re
         if (Test-IsDir $a) { SbConf "$rel deleted by agent but is a directory locally -> kept"; continue }
         if (-not (Test-SameFile $dst $base)) { SbConf "$rel deleted by agent but changed locally -> kept"; continue }
         try { [IO.File]::Delete($dst) } catch { SbFail "D ${rel}: $($_.Exception.Message)"; continue }
-        Note "  D $rel"; $script:sbOk++
+        Note "  D $rel"; $script:saOk++
         # Remove parent dirs the agent removed too, if they are now empty locally.
         $q = $rel
         while ($q.Contains('/')) {
@@ -220,10 +229,10 @@ function Sync-Back([string]$Id, [string]$Dir, [string[]]$Skip = @(), [string]$Re
         $op = $pr[0]; $rel = $pr[1]
         $dst = Join-Rel $Dir $rel; $new = Join-Rel $work $rel; $base = Join-Rel $input0 $rel
         $copy = "$dst.agent-$Id"
-        if ((Get-ParentState $work $rel) -ne 0 -or -not (Test-RegularFile $new)) { SbFail "$op $rel refused: not a file in work/"; continue }
+        if ((Get-ParentState $work $rel) -ne 0 -or -not (Test-RegularFile $new)) { SbFail "$op $rel refused: not a file in $nl"; continue }
         if ($op -ceq 'M') {
-            if ((Get-ParentState $input0 $rel) -ne 0 -or -not (Test-RegularFile $base)) { SbFail "M $rel refused: not a file in input/"; continue }
-        } elseif (Test-RegularFile $base) { SbFail "A $rel refused: already a file in input/"; continue }
+            if ((Get-ParentState $input0 $rel) -ne 0 -or -not (Test-RegularFile $base)) { SbFail "M $rel refused: not a file in $bl"; continue }
+        } elseif (Test-RegularFile $base) { SbFail "A $rel refused: already a file in $bl"; continue }
         $ps = Get-ParentState $Dir $rel
         if ($ps -eq 1) { SbFail "$op $rel refused: a parent directory is a symlink"; continue }
         if ($ps -eq 2) { SbConf "${rel}: a parent is a file locally -> agent's copy left in $new"; continue }
@@ -239,10 +248,10 @@ function Sync-Back([string]$Id, [string]$Dir, [string[]]$Skip = @(), [string]$Re
             try {
                 [void][IO.Directory]::CreateDirectory($par)
                 [IO.File]::Copy($new, $dst, $false)
-                Note "  $op $rel"; $script:sbOk++
+                Note "  $op $rel"; $script:saOk++
             } catch { SbFail "$op ${rel}: $($_.Exception.Message)" }
         } elseif (-not (Test-Reparse $a) -and -not (Test-IsDir $a) -and ((($op -ceq 'M') -and (Test-SameFile $dst $base)) -or (Test-SameFile $dst $new))) {
-            try { [IO.File]::Copy($new, $dst, $true); Note "  $op $rel"; $script:sbOk++ }
+            try { [IO.File]::Copy($new, $dst, $true); Note "  $op $rel"; $script:saOk++ }
             catch { SbFail "$op ${rel}: $($_.Exception.Message)" }
         } elseif (Copy-Safe $new $copy) {
             SbConf "$rel changed locally too -> kept yours, agent's copy: $rel.agent-$Id"
@@ -250,11 +259,87 @@ function Sync-Back([string]$Id, [string]$Dir, [string[]]$Skip = @(), [string]$Re
     }
 
     $extra = if ($skipped -gt 0) { ", $skipped --input files not synced" } else { '' }
-    Note "synced into ${Dir}: $($script:sbOk) applied, $($script:sbConf) conflicts, $($script:sbFail) failed$extra"
-    if ($script:sbFail -gt 0) { return 4 }
-    if ($script:sbConf -gt 0) { return 3 }
+    Note "synced into ${Dir}: $($script:saOk) applied, $($script:saConf) conflicts, $($script:saFail) failed$extra"
+    if ($script:saFail -gt 0) { return 4 }
+    if ($script:saConf -gt 0) { return 3 }
     return 0
 }
+
+# Sync-Back <task-id> <dir> [skip] [results-dir]: Sync-Apply of a finished task, with
+# <results>\tasks\<id>\input as the base and work\ + changes.txt as the agent's side.
+function Sync-Back([string]$Id, [string]$Dir, [string[]]$Skip = @(), [string]$ResultsDir = '') {
+    if ($Id -cnotmatch '^[A-Za-z0-9_-]+$') { Note "agent: sync: bad task id '$Id'"; return 4 }
+    # .NET resolves relative paths against the process cwd, not the PowerShell location.
+    if ($ResultsDir) { $ResultsDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResultsDir) }
+    $t = if ($ResultsDir) { Join-Path (Join-Path $ResultsDir 'tasks') $Id } else { Get-TaskDir $Id }
+    if (-not (Test-Path -LiteralPath (Join-Path $t 'changes.txt') -PathType Leaf)) {
+        Note "agent: no changes.txt for task $Id (task failed early?), nothing synced"; return 4
+    }
+    return (Sync-Apply (Join-Path $t 'input') (Join-Path $t 'work') (Join-Path $t 'changes.txt') $Dir $Id $Skip)
+}
+
+# Live sync during `chat --workspace` (orchestrator `chat --live`). The orchestrator keeps
+# <task>\live\: 000000\ = input\, then after each mirror pull that changed work\ it writes
+# <seq>.changes (rows from snapshot seq-1 to seq) and then the snapshot dir <seq>\ (a dir's
+# existence means its .changes is complete); at chat end it writes DONE = the final seq.
+# Invoke-LiveLoop applies the snapshots in order (base = previous snapshot), deletes each
+# applied base, and returns once the seq in DONE is applied. It runs in a separate hidden
+# PowerShell process (internal command _live-sync) whose stderr is the log file: it must
+# never write to the terminal (pi's TUI owns it).
+# Returns the worst Sync-Apply code (0, 3, 4); 9 = the wrapper (ParentPid) vanished first.
+function Invoke-LiveLoop([string]$Id, [string]$Dir, [int]$ParentPid, [string[]]$Skip, [string]$ResultsDir) {
+    $t = if ($ResultsDir) { Join-Path (Join-Path $ResultsDir 'tasks') $Id } else { Get-TaskDir $Id }
+    $live = Join-Path $t 'live'
+    $cur = 0; $worst = 0; $n = 0; $ok = 0; $conf = 0; $fail = 0
+    $iv = 2; if ($env:AGENT_LIVE_INTERVAL) { $iv = [double]$env:AGENT_LIVE_INTERVAL }
+    while ($true) {
+        while ($true) {
+            $a = '{0:D6}' -f $cur; $b = '{0:D6}' -f ($cur + 1)
+            if (-not (Test-Path -LiteralPath (Join-Path $live $b) -PathType Container)) { break }
+            Note "== snapshot $b ($(Get-Date -Format 'HH:mm:ss'))"
+            $r = Sync-Apply (Join-Path $live $a) (Join-Path $live $b) (Join-Path $live "$b.changes") $Dir $Id $Skip
+            if ($r -gt $worst) { $worst = $r }
+            $n++; $ok += $script:saOk; $conf += $script:saConf; $fail += $script:saFail
+            Remove-Item -LiteralPath (Join-Path $live $a) -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $live "$a.changes") -Force -ErrorAction SilentlyContinue
+            $cur++
+        }
+        $doneFile = Join-Path $live 'DONE'
+        if (Test-Path -LiteralPath $doneFile -PathType Leaf) {
+            $d = ([IO.File]::ReadAllText($doneFile) -replace '[^0-9]', '')
+            if ($d -and ([int]$d -le $cur)) {
+                Note ("== summary: $n snapshots, $ok applied, $conf conflicts, $fail failed")
+                Note ("== done: snapshot " + ('{0:D6}' -f $cur) + ' applied')
+                return $worst
+            }
+        }
+        if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
+            Note '== wrapper gone before the chat finished'
+            return 9
+        }
+        Start-Sleep -Seconds $iv
+    }
+}
+
+# Quote one argument for Start-Process -ArgumentList (it joins the array with spaces).
+function Quote-Arg([string]$a) {
+    # CommandLineToArgvW rules: backslashes before a quote are doubled and the quote escaped;
+    # trailing backslashes are doubled so they do not escape the closing quote.
+    $q = $a -replace '(\\*)"', '$1$1\"'
+    $q = $q -replace '(\\+)$', '$1$1'
+    return '"' + $q + '"'
+}
+
+# Stage the tar at $TarPath into tasks/<id>/input via `orchestrator.py stage` (no copy on
+# disk in results\). PowerShell 5.1 corrupts binary data in native-to-native pipes, so the
+# tar goes in through a cmd.exe `<` redirect (byte-safe). cmd runs in the tar's folder so the
+# command has no quoting problems; the task id is hex.
+function Invoke-Stage([string]$Id, [string]$TarPath) {
+    $line = "docker compose exec -T orchestrator python /app/orchestrator.py stage --task-id $Id --input-tar - < " + (Split-Path -Leaf $TarPath)
+    Push-Location -LiteralPath (Split-Path -Parent $TarPath)
+    try { & cmd /d /s /c $line } finally { Pop-Location }
+}
+
 
 $cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
 $rest = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)] | ForEach-Object { [string]$_ }) } else { @() }
@@ -287,6 +372,14 @@ switch ($cmd) {
         exit 0
     }
     'shell'  { & docker compose exec orchestrator bash; exit $LASTEXITCODE }
+    # Internal entry point: the background live-sync loop of `chat --workspace` (not part of the CLI).
+    # usage: _live-sync <task-id> <dir> <wrapper-pid> [skip-name...]
+    '_live-sync' {
+        if ($rest.Count -lt 3) { Fail 'usage: .\agent.bat _live-sync <task-id> <dir> <wrapper-pid> [skip...]' }
+        $lskip = if ($rest.Count -gt 3) { [string[]]@($rest[3..($rest.Count - 1)]) } else { [string[]]@() }
+        $lres = if ($env:AGENT_RESULTS_DIR) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:AGENT_RESULTS_DIR) } else { '' }
+        exit (Invoke-LiveLoop $rest[0] $rest[1] ([int]$rest[2]) $lskip $lres)
+    }
     'run'    { }
     'chat'   { }
     default  { Show-Usage; if ($cmd) { exit 2 } else { exit 0 } }
@@ -299,6 +392,7 @@ $allFiles = $false
 $inputs = New-Object System.Collections.Generic.List[string]
 $inputNames = New-Object System.Collections.Generic.List[string]
 $pass = New-Object System.Collections.Generic.List[string]
+$resume = $null
 for ($i = 0; $i -lt $rest.Count; $i++) {
     switch ($rest[$i]) {
         '--workspace' {
@@ -318,7 +412,26 @@ for ($i = 0; $i -lt $rest.Count; $i++) {
         }
         '--no-sync' { $doSync = $false }
         '--all-files' { $allFiles = $true }
+        '--resume' {
+            $i++
+            if ($i -ge $rest.Count -or $rest[$i] -cnotmatch '^[A-Za-z0-9_-]+$') { Fail '--resume needs a task id' }
+            $resume = $rest[$i]; $pass.Add('--resume'); $pass.Add($resume)
+        }
         default { $pass.Add($rest[$i]) }
+    }
+}
+
+# --resume X without --workspace: reuse the folder X ran against, if it still exists.
+if ($resume -and -not $workspace) {
+    $wp = Join-Path (Get-TaskDir $resume) 'workspace.path'
+    if (Test-Path -LiteralPath $wp -PathType Leaf) {
+        $prev = ([IO.File]::ReadAllText($wp, (New-Object Text.UTF8Encoding $false)) -split "`r?`n")[0].Trim()
+        if ($prev -and (Test-Path -LiteralPath $prev -PathType Container)) {
+            $workspace = (Resolve-Path -LiteralPath $prev).Path
+            Note "resuming $resume with --workspace $workspace"
+        } else {
+            Note "agent: $resume ran against '$prev', which no longer exists; resuming without --workspace"
+        }
     }
 }
 
@@ -338,22 +451,26 @@ $id = [guid]::NewGuid().ToString('N').Substring(0, 12)
 $pass.Add('--task-id'); $pass.Add($id)
 $tarPath = $null
 $listPath = $null
+$liveProc = $null
+$liveLog = $null
+$chatReturned = $false
+$rc = 0
+# chat --workspace with sync on: changes reach the workspace while chatting (live sync)
+# instead of once at the end.
+$live = ($cmd -eq 'chat') -and $workspace -and $doSync
+if ($live) { $pass.Add('--live') }
 
 try {
-    if (-not $workspace -and $inputs.Count -eq 0) {
-        Invoke-Orchestrator (@($cmd) + $pass.ToArray())
-        $rc = $LASTEXITCODE
-    } else {
+    if ($workspace -or $inputs.Count -gt 0) {
         # Build one tar: workspace contents at the root, each --input under its basename.
-        # Written into .\results\.incoming (mounted as /data in the orchestrator) and passed
-        # by path: piping binary data between native commands is not byte-safe in
-        # Windows PowerShell 5.1 / PowerShell < 7.4, and chat needs stdin for the terminal.
+        # Written to a temp file OUTSIDE results\ and fed to `orchestrator.py stage` through a
+        # cmd.exe redirect: piping binary data between native commands is not byte-safe in
+        # Windows PowerShell 5.1 / PowerShell < 7.4. The temp tar is deleted right after.
         if (-not (Get-Command tar -ErrorAction SilentlyContinue)) {
             Fail 'tar not found (Windows 10 1803+ ships C:\Windows\System32\tar.exe)'
         }
-        $incoming = Join-Path (Join-Path $PSScriptRoot 'results') '.incoming'
-        New-Item -ItemType Directory -Force -Path $incoming | Out-Null
-        $tarPath = Join-Path $incoming "$id.tar"
+        $tmpDir = [IO.Path]::GetTempPath().TrimEnd([IO.Path]::DirectorySeparatorChar)
+        $tarPath = Join-Path $tmpDir "agent-stage-$id.tar"
         # <file>.agent-<id> conflict copies from earlier syncs stay home too.
         $tarArgs = @('-cf', $tarPath, '--exclude=.git', '--exclude=node_modules', '--exclude=.venv', '--exclude=__pycache__',
                      ('--exclude=*.agent-' + ('[0-9a-f]' * 12)))
@@ -368,23 +485,76 @@ try {
         }
         if ($listed.Count -gt 0) {
             Note "workspace is in a git repo: uploading $($listed.Count) non-ignored files (--all-files for everything)"
-            $listPath = Join-Path $incoming "$id.list"
+            $listPath = Join-Path $tmpDir "agent-stage-$id.list"
             [IO.File]::WriteAllLines($listPath, [string[]]$listed, (New-Object Text.UTF8Encoding $false))
             $tarArgs += @('-C', $workspace, '-T', $listPath)
         } elseif ($workspace) { $tarArgs += @('-C', $workspace, '.') }
         foreach ($p in $inputs) { $tarArgs += @('-C', (Split-Path -Parent $p), (Split-Path -Leaf $p)) }
         & tar @tarArgs
         if ($LASTEXITCODE -ne 0) { Fail "tar failed with exit code $LASTEXITCODE" }
-        Invoke-Orchestrator (@($cmd) + $pass.ToArray() + @('--input-tar', "/data/.incoming/$id.tar"))
-        $rc = $LASTEXITCODE
+        Invoke-Stage $id $tarPath
+        $strc = $LASTEXITCODE
+        Remove-Item -LiteralPath $tarPath -Force -ErrorAction SilentlyContinue
+        $tarPath = $null
+        if ($strc -ne 0) { Note "agent: staging the workspace failed (exit $strc)"; exit $strc }
+        # Remembered for `--resume <id>` (the default --workspace of a resumed chat).
+        if ($workspace) {
+            try {
+                [IO.File]::WriteAllText((Join-Path (Get-TaskDir $id) 'workspace.path'), "$workspace`n", (New-Object Text.UTF8Encoding $false))
+            } catch {
+                Note "agent: could not write results\tasks\$id\workspace.path (--resume will need --workspace)"
+            }
+        }
     }
+    if ($live) {
+        # Background loop in its own hidden PowerShell process; its stderr is the log file.
+        $liveLog = Join-Path (Get-TaskDir $id) 'live-sync.log'
+        $liveOut = Join-Path (Get-TaskDir $id) 'live-sync.out'
+        $hostExe = (Get-Process -Id $PID).Path
+        $largs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-Arg $PSCommandPath),
+                   '_live-sync', $id, (Quote-Arg $workspace), "$PID") + @($inputNames | ForEach-Object { Quote-Arg $_ })
+        $liveProc = Start-Process -FilePath $hostExe -ArgumentList $largs -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $liveOut -RedirectStandardError $liveLog
+        $null = $liveProc.Handle  # keep the handle so ExitCode is readable after exit
+    }
+    Invoke-Orchestrator (@($cmd) + $pass.ToArray())
+    $rc = $LASTEXITCODE
+    $chatReturned = $true
 } finally {
     if ($tarPath) { Remove-Item -LiteralPath $tarPath -Force -ErrorAction SilentlyContinue }
     if ($listPath) { Remove-Item -LiteralPath $listPath -Force -ErrorAction SilentlyContinue }
+    if ($liveProc -and -not $liveProc.HasExited -and -not $chatReturned) {
+        # interrupted (Ctrl-C, error): stop the loop; unapplied snapshots stay in live\
+        try { $liveProc.Kill() } catch { }
+        Note "agent: live sync stopped; unapplied snapshots kept in $(Join-Path (Get-TaskDir $id) 'live') (log: $liveLog)"
+    }
 }
 
 $src = 0
-if ($workspace -and $doSync) {
+if ($live) {
+    Note ''
+    Note "chat ended; applying the last changes to $workspace ..."
+    # Wait (AGENT_LIVE_DRAIN s, default 60) for the loop to apply the seq in live\DONE.
+    $drain = 60; if ($env:AGENT_LIVE_DRAIN) { $drain = [int]$env:AGENT_LIVE_DRAIN }
+    $exited = $liveProc.WaitForExit($drain * 1000)
+    $liveDir = Join-Path (Get-TaskDir $id) 'live'
+    $lcode = -1
+    if ($exited) { $lcode = $liveProc.ExitCode } else { try { $liveProc.Kill() } catch { } }
+    Remove-Item -LiteralPath $liveOut -Force -ErrorAction SilentlyContinue
+    if ($lcode -ge 0 -and $lcode -le 4) {
+        $sum = 'live sync'
+        if (Test-Path -LiteralPath $liveLog -PathType Leaf) {
+            $m = @(Get-Content -LiteralPath $liveLog | Where-Object { $_ -like '== summary: *' }) | Select-Object -Last 1
+            if ($m) { $sum = 'live sync into ' + $workspace + ': ' + ($m -replace '^== summary: ', '') }
+        }
+        Remove-Item -LiteralPath $liveDir -Recurse -Force -ErrorAction SilentlyContinue
+        Note "$sum (log: $liveLog)"
+        $src = $lcode
+    } else {
+        Note "agent: live sync did not finish; unapplied snapshots kept in $liveDir (log: $liveLog)"
+        $src = 4
+    }
+} elseif ($workspace -and $doSync) {
     Note ''
     $src = Sync-Back $id $workspace $inputNames.ToArray()
 }

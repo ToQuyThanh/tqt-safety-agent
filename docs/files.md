@@ -3,11 +3,15 @@
 Mỗi task có một workspace riêng là `/sandbox/work` bên trong sandbox. Mọi thứ bạn đưa vào đều nằm ở đó. `results/tasks/<id>/work/` luôn được giữ **giống hệt** `/sandbox/work`: với `run` là lúc task kết thúc, với `chat` là liên tục mỗi vài giây. Khi xong, thay đổi được đồng bộ ngược về thư mục `--workspace` của bạn, rồi sandbox bị xoá.
 
 ```
---workspace DIR ──(tar)──► results/tasks/<id>/input/ ──(tar)──► /sandbox/work
-      ▲                                                            │ agent làm việc
-      │ sync 3 chiều (base = input/)                               │ mirror (chat: mỗi 5s)
-      └──────────────── results/tasks/<id>/work/ ◄─────────────────┘
+--workspace DIR ──(tar stream)──► results/tasks/<id>/input/ ──(tar)──► /sandbox/work (+ git baseline)
+      ▲                                                                   │ agent làm việc
+      │ sync 3 chiều (base = input/)                                      │ mirror tăng dần (chat: mỗi 5s)
+      └──────────────────── results/tasks/<id>/work/ ◄────────────────────┘
 ```
+
+Wrapper stream tar thẳng vào `input/` (`orchestrator stage`), không còn file `results/.incoming/<id>.tar` hay thư mục `uploads/` trung gian cho CLI. Chiều kéo về là **tăng dần**: sandbox giữ danh sách file theo từng generation, chỉ file đổi (ctime mới hơn) hoặc mới thêm mới được truyền; các file còn lại trong `work/` là hard link tới bản trước (và tới `input/` nếu chưa đổi), nên mỗi lần mirror chỉ tốn đúng phần thay đổi.
+
+**Git baseline.** Nếu workspace chưa có `.git`, orchestrator chạy `git init` trong sandbox và tạo commit đầu "workspace snapshot (before task)" chứa đúng những gì bạn đã upload, để agent (và subagent `reviewer`) dùng `git status` / `git diff`. `.git` (ở mọi độ sâu) không bao giờ được kéo về `work/`, không xuất hiện trong `changes.txt` và không bao giờ được sync vào `--workspace`.
 
 ## 1. CLI (`./agent`), chạy trên máy đặt stack
 
@@ -43,7 +47,7 @@ trong `/etc/passwd` cho uid của orchestrator. Vì vậy orchestrator nén work
 chia thành từng khúc 3 MiB, nối lại trong sandbox rồi mới giải nén. Kích thước workspace không còn bị giới hạn,
 đã test với khoảng 44 MB (38 MiB sau nén, 13 khúc). Chiều kéo về (stdout) không bị giới hạn.
 
-- `input/`, `work/` và các upload dùng hard link nên không tốn thêm dung lượng đĩa.
+- `input/`, `work/` và các snapshot live dùng hard link nên không tốn thêm dung lượng đĩa.
 - Bước so sánh bỏ qua việc tính hash cho file giữ nguyên kích thước và mtime (tar giữ mtime khi đẩy vào và kéo về).
 - `chat` tự giãn chu kỳ mirror: thời gian kéo workspace về chiếm tối đa khoảng 1/4 thời gian.
 - Với codebase lớn, nên để agent giao việc quét file cho các subagent `scout` chạy song song,
@@ -90,7 +94,22 @@ Khi `run` hoặc `chat` kết thúc, wrapper áp các thay đổi trong `changes
 - Các bản `<file>.agent-<id>` (`<id>` gồm 12 ký tự hex) **không được upload** ở lần chạy sau. Hãy tự xem rồi xoá chúng.
 - Áp lại bằng tay, hoặc áp vào một thư mục khác: `./agent sync <task-id> <dir>` (Windows: `.\agent.bat sync <task-id> <dir>`).
   Biến môi trường `AGENT_RESULTS_DIR` đổi thư mục `results` mà lệnh `sync` đọc (dùng cho test).
-- Trong lúc `chat`, `results/tasks/<id>/work/` được cập nhật mỗi `CHAT_SYNC_SECONDS` giây (mặc định 5, đặt `0` để chỉ cập nhật khi thoát). Thư mục `--workspace` chỉ được ghi **khi thoát chat**, để không ghi đè lên file bạn đang sửa.
+- Trong lúc `chat`, `results/tasks/<id>/work/` và `session/` được cập nhật mỗi `CHAT_SYNC_SECONDS` giây (mặc định 5, đặt `0` để chỉ cập nhật khi thoát). Với `--workspace`, thay đổi cũng được áp vào thư mục của bạn trong lúc chat, xem mục dưới.
+
+### Live sync trong lúc chat
+
+Với `./agent chat --workspace DIR` (không có `--no-sync`), sau mỗi lần mirror orchestrator ghi một snapshot `results/tasks/<id>/live/<seq>/` (hard link, `000000` là `input/`) cùng `live/<seq>.changes` (định dạng như `changes.txt`). Một vòng lặp nền của wrapper, cứ ~2 giây, áp từng snapshot theo thứ tự vào `DIR` bằng cùng quy tắc merge 3 chiều ở trên (base = snapshot trước), rồi xoá snapshot đã áp. Vòng lặp **không ghi ra terminal**; log nằm ở `results/tasks/<id>/live-sync.log`. Xung đột vẫn tạo `<file>.agent-<id>`.
+
+Khi thoát chat, wrapper đợi vòng lặp áp nốt các snapshot còn lại (tối đa ~60 s, theo `live/DONE`), in một dòng tổng kết kèm đường dẫn log rồi xoá `live/`. Bước `sync_back` cuối chat không chạy nữa vì base đã đổi theo từng snapshot; mã thoát giữ nguyên (`0` / `3` / `4` / mã của task). `run` vẫn đồng bộ một lần khi kết thúc.
+
+### Tiếp tục một chat (`--resume`)
+
+```bash
+./agent chat --resume <task-id>                    # dùng lại workspace.path đã ghi của task cũ
+./agent chat --resume <task-id> --workspace DIR    # hoặc chỉ định thư mục khác
+```
+
+Mỗi chat/run có `--workspace` ghi đường dẫn tuyệt đối vào `results/tasks/<id>/workspace.path`. Khi `--resume X` không kèm `--workspace` và đường dẫn đó vẫn tồn tại, wrapper dùng lại nó (và in ra). Task `X` phải là chat/run đã có `session/`. Task mới được stage từ `--workspace` nếu có, nếu không thì từ `work/` của `X`; `session/` của `X` được đẩy vào sandbox và pi chạy với `--continue` (cwd vẫn là `/sandbox/work`). Profile, policy, provider, model, thinking mặc định lấy từ `status.json` của `X`, đặt cờ để ghi đè. `status.json` của task mới có `resumed_from: X`. Prompt đầu tiên là tùy chọn.
 
 **An toàn.** Bước sync không tin `changes.txt` (file này sinh ra từ cây file do agent tạo). Mỗi dòng phải có dạng
 `A|M|D<TAB>đường-dẫn`. Đường dẫn phải là đường dẫn tương đối kiểu posix, không có thành phần rỗng, `.` hay `..`,
@@ -158,8 +177,8 @@ của response; file thường có đường dẫn `..` vẫn làm cả upload b
 
 - Agent chỉ ghi được trong `/sandbox` và `/tmp`. Context chung đã dặn agent để kết quả trong `/sandbox/work`.
 - Không upload secret. Sandbox chặn egress, nhưng nội dung file vẫn được gửi cho Gemini như một phần context.
-- `results/tasks/` không tự dọn. Xoá bằng tay: `rm -rf results/tasks/<id>`. Upload gửi qua CLI bị xoá ngay sau khi
-  chép vào `input/`. Khi orchestrator khởi động, upload HTTP (`results/uploads/`) và file tạm `results/.incoming/`
+- `results/tasks/` không tự dọn. Xoá bằng tay: `rm -rf results/tasks/<id>`. CLI stream thẳng vào `input/` nên không
+  để lại bản tạm. Khi orchestrator khởi động, upload HTTP (`results/uploads/`) và file tạm `results/.incoming/`
   cũ hơn `UPLOAD_TTL_HOURS` (mặc định 24) bị xoá.
 - `changes.txt`: mỗi dòng `OP<TAB>PATH`, `OP` là `A|M|D`, `PATH` là đường dẫn tương đối kiểu posix, UTF-8, không bắt đầu
   bằng `/`, không có thành phần rỗng / `.` / `..`, không chứa `\n` `\r` `\t`. File nào có tên vi phạm (vd. tên chứa xuống

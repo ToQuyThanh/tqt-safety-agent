@@ -31,11 +31,11 @@ docker compose (máy Linux có Docker Engine >= 28)
 ### Luồng 1 task
 
 1. Chọn `profile` (harness), `policy`, `provider` và `model`. Thứ tự ưu tiên: tham số của request, rồi `profile.json`, rồi `.env`.
-2. Stage đầu vào vào `results/tasks/<id>/input/`: file upload, `--workspace`, `--input`, hoặc `--repo` (orchestrator tự clone).
+2. Stage đầu vào vào `results/tasks/<id>/input/` (bản gốc, làm base để so sánh): file upload, `--workspace`, `--input`, hoặc `--repo` (orchestrator tự clone). Với CLI, wrapper stream tar thẳng vào `input/` (`orchestrator stage`), không còn bước trung gian `results/.incoming/<id>.tar` hay `uploads/`.
 3. `openshell sandbox create --from tqt-sandbox:0.2.0 --policy policies/<policy>.yaml --provider <của task> [--provider <provider khác có key>] --detach`. Provider phụ dành cho subagent, ví dụ scout dùng DeepSeek.
-4. Đẩy harness đã gộp (`_shared` + `<profile>`) vào `/sandbox/.pi/agent`, và workspace vào `/sandbox/work` (`tar | gzip` chia khúc 3 MiB qua `sandbox exec`, nên không bị giới hạn 4 MiB).
+4. Đẩy harness đã gộp (`_shared` + `<profile>`) vào `/sandbox/.pi/agent`, và workspace vào `/sandbox/work` (`tar | gzip` chia khúc 3 MiB qua `sandbox exec`, nên không bị giới hạn 4 MiB). Nếu workspace chưa có `.git`, orchestrator tạo một git repo trong sandbox với commit đầu "workspace snapshot (before task)" để agent dùng `git status` / `git diff`. `.git` này không bao giờ được kéo về.
 5. `pi --mode json --session-dir … --model <model> "<prompt>"`. Event lưu vào `events.jsonl`; agent có thể giao việc cho subagent (xem [docs/subagents.md](docs/subagents.md)).
-6. Mirror `/sandbox/work` về `work/`, `/sandbox/artifacts` về `artifacts/`, session về `session/`, ghi `changes.txt` + `changes.patch`, rồi xoá sandbox. Wrapper đồng bộ thay đổi ngược về `--workspace` (merge 3 chiều). `./agent review <id>` kiểm tra lại kết quả trong một sandbox mới.
+6. Mirror `/sandbox/work` về `work/` theo kiểu tăng dần (chỉ kéo file đổi; file không đổi dùng chung hard link với `input/`), `/sandbox/artifacts` về `artifacts/`, session về `session/`, ghi `changes.txt` + `changes.patch`, rồi xoá sandbox. Wrapper đồng bộ thay đổi ngược về `--workspace` (merge 3 chiều). `./agent review <id>` kiểm tra lại kết quả trong một sandbox mới.
 
 ## Chọn model
 
@@ -113,7 +113,7 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
   .\agent.bat run "Tóm tắt" --input .\report.pdf --input .\data.csv
   .\agent.bat config; .\agent.bat status <task-id>
   ```
-  `agent.bat`/`agent.ps1` có cùng các lệnh và cờ với `./agent`. File đầu vào được đóng gói bằng `tar.exe` (có sẵn từ Windows 10) vào `results\.incoming\`, không đi qua pipe, vì PowerShell 5.1 làm hỏng dữ liệu nhị phân khi pipe giữa hai lệnh native. Nếu prompt có dấu `"`, hãy chạy `.\agent.ps1` trực tiếp trong PowerShell thay vì qua `.bat`.
+  `agent.bat`/`agent.ps1` có cùng các lệnh và cờ với `./agent`. File đầu vào được đóng gói bằng `tar.exe` (có sẵn từ Windows 10) vào một file tạm trong `%TEMP%` (ngoài `results\`), rồi nạp vào `orchestrator stage` bằng redirect `<` của `cmd.exe` thay vì pipe PowerShell (PowerShell 5.1 làm hỏng dữ liệu nhị phân khi pipe giữa hai lệnh native); file tạm bị xoá ngay sau khi stage. `chat --workspace` đồng bộ live qua một tiến trình PowerShell ẩn (log: `results\tasks\<id>\live-sync.log`). Nếu prompt có dấu `"`, hãy chạy `.\agent.ps1` trực tiếp trong PowerShell thay vì qua `.bat`.
   Bootstrap tự chuẩn hoá `.env` (bỏ BOM, đổi CRLF thành LF) nếu bạn sửa file bằng Notepad. `.gitattributes` giữ đúng kiểu xuống dòng cho các file khi clone trên Windows.
 - **Windows (WSL2):** cũng có thể chạy `./bootstrap.sh` và `./agent` trong shell WSL2. Khi đó bật *Settings → Resources → WSL integration* cho distro và clone repo vào `~/` của WSL.
 - `DOCKER_GID` và `GATEWAY_UID` do bootstrap **tự xác định**: nó đọc quyền của `docker.sock` từ bên trong một container, vì trên Docker Desktop socket nằm trong VM chứ không phải trên host. Nếu socket không cho group ghi, gateway sẽ chạy bằng root trong container của nó.
@@ -129,13 +129,18 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
 ./agent run "Tóm tắt" --input ./report.pdf --input ./data.csv
 ./agent run "Review bảo mật" --workspace ./myapp --profile security-review
 ./agent chat --workspace ~/code/myapp --policy python   # TUI của pi trong sandbox
+./agent chat --resume <task-id>                         # tiếp tục chat cũ (cùng workspace + session)
 ./agent status <task-id>     # hoặc: ./agent logs <task-id>
 ./agent sync <task-id> <dir> # áp lại thay đổi của một task vào thư mục
 ```
 
 Với `--workspace`, thay đổi của agent được **ghi ngược về thư mục của bạn** khi task kết thúc. File bạn tự sửa trong lúc đó không bị ghi đè; xem [docs/files.md](docs/files.md#đồng-bộ-ngược-về---workspace). Dùng `--no-sync` nếu chỉ muốn xem kết quả trong `results/`.
 
-`chat` mở TUI đầy đủ của pi (gõ lệnh như `/model`, `/skill:...`, `/fix-tests`) bên trong một sandbox, dùng cùng policy, harness và key như `run`. Thoát bằng Ctrl+D; session được lưu ở `results/tasks/<id>/session/`.
+`chat` mở TUI đầy đủ của pi (gõ lệnh như `/model`, `/skill:...`, `/fix-tests`) bên trong một sandbox, dùng cùng policy, harness và key như `run`. Thoát bằng Ctrl+D; session được lưu ở `results/tasks/<id>/session/` và được cập nhật liên tục trong lúc chat.
+
+Với `chat --workspace DIR`, thay đổi của agent được **đồng bộ vào DIR ngay trong lúc chat** (khoảng vài giây một lần), không phải đợi thoát. Snapshot nằm ở `results/tasks/<id>/live/`, log ở `results/tasks/<id>/live-sync.log` (không in ra terminal để không làm hỏng TUI). Xung đột được xử lý như đồng bộ ngược thường: file của bạn được giữ, bản của agent lưu thành `<file>.agent-<id>`. Chi tiết: [docs/files.md](docs/files.md#live-sync-trong-lúc-chat).
+
+`./agent chat --resume <task-id>` tiếp tục một chat trước đó: dùng lại đường dẫn workspace đã ghi (`workspace.path`, nếu không đưa `--workspace`) hoặc `work/` của task cũ, đẩy lại `session/` vào sandbox và chạy pi với `--continue`. Profile, policy, provider, model, thinking kế thừa từ task cũ trừ khi bạn đặt lại bằng cờ.
 
 HTTP API (`127.0.0.1:3000`; từ máy khác dùng `ssh -L 3000:127.0.0.1:3000 user@server` hoặc Tailscale):
 
