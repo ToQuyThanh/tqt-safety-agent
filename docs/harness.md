@@ -123,7 +123,8 @@ tests/harness/run.sh
 
 | Field | Hiện tại | Ghi chú |
 |---|---|---|
-| `modelThinkingLevels` | hydrogen=low, argon=medium, carbon=high, deepseek-flash=low | Mức thinking theo model |
+| `modelThinkingLevels` | hydrogen=medium, argon=medium, carbon=high, deepseek-flash=low | Mức thinking theo model (Hydrogen = medium, issue #13). Profile `review` / `security-review` giữ `thinking: high` có chủ ý: re-validate cần suy luận sâu hơn task thường |
+| `hideThinkingBlock` | `true` | Chỉ ẩn khối thinking trong transcript của TUI (`./agent chat`). **Không giảm token**: model vẫn thinking và tính phí như cũ; chỉ hạ level mới giảm. Không ảnh hưởng `--mode json`: `events.jsonl` vẫn chứa khối thinking thô, còn `summary` trong `status.json` chỉ lấy block `text` nên không có thinking |
 | `retry.*` | agent retry 6 lần, backoff từ 4s tới 60s; `provider.maxRetries: 0` | Xử lý lỗi 429. Theo `docs/settings.md` của pi 1.5.2 (mục Retry): *"Keep `retry.provider.maxRetries` at `0` unless provider-level retries are required. Provider retries can delay Pi from handling quota and usage-limit errors itself."* Trước đây 3 lần provider retry lồng trong 4 lần agent retry làm 429 kéo dài |
 | `compaction.*` | bật | Tóm tắt context khi gần đầy |
 | `defaultProjectTrust` | `never` | Không nạp `.pi/` từ code được upload |
