@@ -1162,6 +1162,30 @@ class QPreflight(Base):
         self.assertEqual(o.reap_sandboxes(), [f"pre-{dead}"])
         self.assertTrue(self.box(f"pre-{live}").exists())
 
+    def test_Q6_non_utf8_input_is_refused_not_a_crash(self):
+        # Issue #21: a non-UTF-8 console leaves lone surrogates ("\udcc3" for byte 0xC3) in
+        # argv / TTY input; writing them as UTF-8 crashed preflight after all the questions.
+        bad = "s\udcc3a"
+        self.assertFalse(o.is_utf8(bad))
+        with self.assertRaises(o.TaskError):
+            o.new_task(bad, self.opts())
+        # A bad answer is asked again, the good one is kept and preflight.json is written.
+        tid = os.urandom(6).hex()
+        self.reply(json.dumps(self.SPEC))
+        d, shown = self.run_preflight(tid, f"{bad}\nsửa\n\n\ny\n", prompt="sửa hello")
+        self.assertIn("not valid UTF-8", shown)
+        data = json.loads((d / "preflight.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["answers"][0]["answer"], "sửa")
+        # CLI: the bad argv byte gives a short error, no traceback, nothing created.
+        for cmd in ("run", "preflight"):
+            tid = os.urandom(6).hex()
+            proc = self.cli(cmd, bad, "--task-id", tid)
+            _, err = proc.communicate(timeout=60)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("not valid UTF-8", err.decode())
+            self.assertNotIn("Traceback", err.decode())
+            self.assertFalse((self.data / "tasks" / tid).exists())
+
 
 class RTextOutput(Base):
     def test_R1_text_format_is_readable_and_quiet(self):
