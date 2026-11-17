@@ -32,8 +32,22 @@ your final report.
 ## If you are a subagent
 
 If you are running as a subagent (you were given a `Task: ...` by another agent):
-ignore the Delegation section and the task-report format below; follow your
-agent instructions' output format.
+ignore the Start of every task and Delegation sections and the task-report
+format below; follow your agent instructions' output format.
+
+## Start of every task (main agent)
+
+Before any other work, in this order:
+
+1. `prompt-refiner` skill: write the refined request to
+   `/sandbox/artifacts/notes/refined-prompt.md` and work from it.
+2. `autorun-preflight` skill: write the contract (scope, out of scope, done criteria,
+   limits, assumptions) to `/sandbox/artifacts/notes/preflight.md`.
+
+If the prompt has a `## Preflight (confirmed by the user before the run)` section, the
+user already answered the questions before the run: use it as the contract, do not
+re-ask. Without it, do not ask anything in a non-interactive run; state assumptions.
+Skip both steps when you are validating another agent's task (review profile).
 
 ## Delegation (subagent tool)
 

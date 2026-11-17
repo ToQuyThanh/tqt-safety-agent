@@ -116,10 +116,30 @@ class TaskError(ValueError):
     """Invalid task request (reported as HTTP 400 / CLI error)."""
 
 
+# Command traces ("+ ...") and the output of openshell itself. None = stderr. A CLI
+# `run`/`preflight` with --format text points it at the task's orchestrator.log, so
+# the terminal shows only progress and the result.
+TRACE: IO[str] | None = None
+
+
+def trace_stream() -> IO[str]:
+    return TRACE or sys.stderr
+
+
+def set_trace_log(path: Path | str | None) -> None:
+    global TRACE
+    if TRACE is not None:
+        TRACE.close()
+    TRACE = open(path, "a", buffering=1, encoding="utf-8", errors="replace") if path else None
+
+
 def sh(*args: str, check: bool = True, **kw) -> subprocess.CompletedProcess:
-    print("+", " ".join(args), file=sys.stderr)
+    out = trace_stream()
+    print("+", " ".join(args), file=out)
     if "stdout" not in kw and not kw.get("capture_output"):
-        kw["stdout"] = sys.stderr  # keep our own stdout clean (JSON result)
+        kw["stdout"] = out  # keep our own stdout clean (JSON result)
+        if TRACE is not None:
+            kw.setdefault("stderr", out)  # openshell's spinners and notes
     return subprocess.run(args, check=check, text=True, **kw)
 
 
@@ -404,7 +424,8 @@ def push_dir(name: str, src: Path, dest: str = SANDBOX_WORK, exclude: tuple[str,
         raise RuntimeError(f"packing {src} failed (tar rc {rcs[0]}, gzip rc {rcs[1]})")
     sandbox_sh(name, f'mkdir -p "{dest}" && tar -C "{dest}" -xzf "{blob}"; rc=$?; rm -f "{blob}"; exit $rc',
                timeout=XFER_TIMEOUT)
-    print(f"+ pushed {src} -> {name}:{dest} ({sent / 2**20:.1f} MiB gz, {chunks} chunk(s))", file=sys.stderr)
+    print(f"+ pushed {src} -> {name}:{dest} ({sent / 2**20:.1f} MiB gz, {chunks} chunk(s))",
+          file=trace_stream())
     return sent
 
 
@@ -424,7 +445,7 @@ def _pull_note(msg: str, log: Path | None, quiet: bool) -> None:
         with open(log, "a", encoding="utf-8", errors="replace") as f:
             f.write(msg + "\n")
     else:
-        print(msg, file=sys.stderr)
+        print(msg, file=trace_stream())
 
 
 def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK, log: Path | None = None,
@@ -779,7 +800,8 @@ def write_changes(task_dir: Path) -> tuple[dict, list[str]]:
     (unified diff, for review). Returns (counts, skipped paths as repr())."""
     rows, skipped, before, after = change_rows(task_dir / "input", task_dir / "work")
     if skipped:
-        print(f"+ changes: skipped {len(skipped)} unsafe path(s): {', '.join(skipped[:5])}", file=sys.stderr)
+        print(f"+ changes: skipped {len(skipped)} unsafe path(s): {', '.join(skipped[:5])}",
+              file=trace_stream())
     (task_dir / "changes.txt").write_text(format_rows(rows), encoding="utf-8")
     write_patch(task_dir / "changes.patch", rows, before, after)
     return {k: sum(1 for op, _ in rows if op == k) for k in ("A", "M", "D")}, skipped
@@ -1165,7 +1187,7 @@ def build_harness(profile: str, dest: Path) -> None:
             f.unlink()
             f.write_text(text[:m.start()] + text[m.end() + 1:])
             print(f"+ agent {f.stem}: provider {m.group(1)} has no key, inherits the task model",
-                  file=sys.stderr)
+                  file=trace_stream())
 
 
 GIT_BASELINE = (
@@ -1183,15 +1205,8 @@ def _warn(task_dir: Path, msg: str) -> None:
         f.write(f"warning: {msg}\n")
 
 
-def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None,
-                    review_src: Path | None = None, session_src: Path | None = None) -> None:
-    """Create the sandbox and push harness + workspace (+ review material, + the pi
-    session to continue) into it. The workspace becomes a git repo whose first commit
-    is the uploaded snapshot, and pull generation 0 (= input/) is recorded so the
-    first pull already transfers only what the agent changed."""
-    staged = task_dir / "input"
-    if repo:  # clone on the orchestrator side so the sandbox needs no GitHub egress
-        sh("git", "clone", "--depth", "1", repo, str(staged / "repo"))
+def create_sandbox(name: str, opts: dict) -> None:
+    """Create the sandbox (policy + provider credentials) and push the merged harness."""
     # Main provider first, then every other backend with a key (for subagents).
     providers = [opts["provider"]] + [n for n in configured_providers() if n != opts["provider"]]
     attach = [a for n in providers for a in ("--provider", PROVIDERS[n]["openshell"])]
@@ -1202,6 +1217,18 @@ def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None,
         build_harness(opts["profile"], Path(tmp) / "agent")
         push_dir(name, Path(tmp) / "agent", SANDBOX_AGENT_DIR)
     sandbox_sh(name, f'mkdir -p "{SANDBOX_ARTIFACTS}" "{SANDBOX_SESSION_DIR}"')
+
+
+def prepare_sandbox(name: str, task_dir: Path, opts: dict, repo: str | None,
+                    review_src: Path | None = None, session_src: Path | None = None) -> None:
+    """Create the sandbox and push harness + workspace (+ review material, + the pi
+    session to continue) into it. The workspace becomes a git repo whose first commit
+    is the uploaded snapshot, and pull generation 0 (= input/) is recorded so the
+    first pull already transfers only what the agent changed."""
+    staged = task_dir / "input"
+    if repo:  # clone on the orchestrator side so the sandbox needs no GitHub egress
+        sh("git", "clone", "--depth", "1", repo, str(staged / "repo"))
+    create_sandbox(name, opts)
     if review_src is not None:
         push_dir(name, review_src, SANDBOX_REVIEW)
     if session_src is not None and session_src.is_dir() and any(session_src.iterdir()):
@@ -1610,6 +1637,311 @@ def parse_events(events_file: Path) -> tuple[str, str | None, dict]:
     return text, error, usage
 
 
+# --------------------------------------------------------------------------- preflight
+#
+# `./agent run` on a terminal asks its questions BEFORE the run, so the run itself never
+# has to: a short sandbox pass (skills prompt-refiner + autorun-preflight in preflight
+# mode; only the workspace file names, not its contents) turns the request into a
+# refined prompt, scope, done criteria, limits and at most PREFLIGHT_MAX_QUESTIONS
+# questions with default answers (JSON). The user answers on the terminal and confirms;
+# the confirmed contract lands in preflight/<task id>/preflight.json and
+# `run --task-id <id>` adopts it as the task prompt (the dir moves to tasks/<id>/preflight/).
+
+PREFLIGHT_TIMEOUT = int(os.environ.get("PREFLIGHT_TIMEOUT_SECONDS", "300"))
+PREFLIGHT_MAX_QUESTIONS = 3
+PREFLIGHT_MAX_FILES = 200
+PREFLIGHT_HEADING = "## Preflight (confirmed by the user before the run)"
+PREFLIGHT_SHAPE = ('{"refined_prompt": "...", "scope": "...", "out_of_scope": "...", '
+                   '"done_criteria": ["..."], "limits": "...", "assumptions": ["..."], '
+                   '"questions": [{"question": "...", "default": "..."}]}')
+
+
+class PreflightCancelled(Exception):
+    """The user declined to start the run (or closed the terminal)."""
+
+
+def preflight_dir(task_id: str) -> Path:
+    return DATA_DIR / "preflight" / task_id
+
+
+def staged_files(task_id: str) -> tuple[list[str], int]:
+    """First PREFLIGHT_MAX_FILES file names of the staged workspace, and the total count."""
+    staged = DATA_DIR / "tasks" / task_id / "input"
+    names: list[str] = []
+    total = 0
+    for root, dirs, files in os.walk(staged) if staged.is_dir() else []:
+        dirs.sort()
+        for f in sorted(files):
+            total += 1
+            if len(names) < PREFLIGHT_MAX_FILES:
+                names.append(str((Path(root) / f).relative_to(staged)))
+    return names, total
+
+
+def preflight_request(prompt: str, files: list[str], total: int) -> str:
+    listing = "\n".join(files) or "(no files)"
+    if total > len(files):
+        listing += f"\n... and {total - len(files)} more"
+    return (
+        "PREFLIGHT MODE. Do not do the task, do not create or change files, do not delegate. "
+        "This pass only prepares what the orchestrator shows the user before the real run; "
+        "the run itself will not be able to ask anything.\n"
+        "Apply the `prompt-refiner` skill, then the `autorun-preflight` skill (preflight mode) "
+        "to the user request below. Reply with ONLY one JSON object (no code fence, no other "
+        f"text) of this shape:\n{PREFLIGHT_SHAPE}\n"
+        f"At most {PREFLIGHT_MAX_QUESTIONS} questions, each with a sensible default answer; "
+        "[] when the request is already clear. Write every value in the language of the "
+        "user request.\n\n"
+        f"Workspace files uploaded for the run ({total}; contents are not available in this "
+        f"pass):\n{listing}\n\n"
+        f"User request:\n<<<\n{prompt}\n>>>"
+    )
+
+
+def parse_preflight(text: str) -> dict:
+    """Validate the preflight reply (prose or a code fence around the JSON is tolerated)."""
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        raw = json.loads(text[start:end + 1]) if 0 <= start < end else None
+    except json.JSONDecodeError:
+        raw = None
+    if not isinstance(raw, dict):
+        raise TaskError("preflight reply is not a JSON object")
+
+    def txt(v, cap: int = 4000) -> str:
+        return v.strip()[:cap] if isinstance(v, str) else ""
+
+    def items(v) -> list[str]:
+        vals = v if isinstance(v, list) else [v]
+        return [t for t in (txt(x, 1000) for x in vals) if t][:10]
+
+    questions = []
+    for q in raw.get("questions") if isinstance(raw.get("questions"), list) else []:
+        if isinstance(q, str):
+            q = {"question": q}
+        if isinstance(q, dict) and txt(q.get("question")):
+            questions.append({"question": txt(q["question"], 1000), "default": txt(q.get("default"), 1000)})
+    spec = {"refined_prompt": txt(raw.get("refined_prompt"), 20000), "scope": txt(raw.get("scope")),
+            "out_of_scope": txt(raw.get("out_of_scope")), "done_criteria": items(raw.get("done_criteria")),
+            "limits": txt(raw.get("limits")), "assumptions": items(raw.get("assumptions")),
+            "questions": questions[:PREFLIGHT_MAX_QUESTIONS]}
+    if not spec["refined_prompt"]:
+        raise TaskError("preflight reply has no refined_prompt")
+    return spec
+
+
+def compose_preflight_prompt(original: str, spec: dict, answers: list[dict], note: str) -> str:
+    """The run's prompt: refined request + the contract the user confirmed."""
+    lines = [spec["refined_prompt"], "", PREFLIGHT_HEADING,
+             "The user confirmed this before the run. It is the task contract: follow it and do "
+             "not ask questions during the run.", "",
+             "Original request (it wins if the refined text above conflicts with it):",
+             "<<<", original, ">>>", ""]
+    for label, key in (("Scope", "scope"), ("Out of scope", "out_of_scope"), ("Limits", "limits")):
+        if spec[key]:
+            lines.append(f"- {label}: {spec[key]}")
+    for label, key in (("Done when", "done_criteria"), ("Assumptions", "assumptions")):
+        if spec[key]:
+            lines.append(f"- {label}:")
+            lines += [f"  - {v}" for v in spec[key]]
+    if answers:
+        lines.append("- Answers from the user:")
+        for a in answers:
+            lines += [f"  - Q: {a['question']}", f"    A: {a['answer']}"]
+    if note:
+        lines.append(f"- Note from the user: {note}")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_preflight_pass(task_id: str, prompt: str, opts: dict, work: Path) -> dict:
+    """One short pi call in a throwaway sandbox; returns the validated spec."""
+    files, total = staged_files(task_id)
+    name = f"pre-{task_id}"  # OpenShell 0.1.8: sandbox names are at most 19 chars
+    events_file = work / "events.jsonl"
+    with sandbox_slot(on_wait=lambda: print("preflight: waiting for a free sandbox slot...", file=sys.stderr)), \
+            sandbox_session(name, work):
+        create_sandbox(name, opts)
+        sandbox_sh(name, f'mkdir -p "{SANDBOX_WORK}"')
+        pi = pi_args(opts) + ["--mode", "json", "--session-dir", SANDBOX_SESSION_DIR]
+        with open(events_file, "w") as events, open(work / "stderr.log", "a") as err:
+            try:
+                rc = sh("openshell", "sandbox", "exec", "-n", name, "--workdir", SANDBOX_WORK,
+                        "--timeout", str(PREFLIGHT_TIMEOUT), *PI_ENV, "--", *pi,
+                        preflight_request(prompt, files, total),
+                        check=False, stdin=subprocess.DEVNULL, stdout=events, stderr=err,
+                        timeout=PREFLIGHT_TIMEOUT + PI_TIMEOUT_GRACE).returncode
+            except subprocess.TimeoutExpired:
+                raise TaskError(f"preflight timed out after {PREFLIGHT_TIMEOUT}s") from None
+    text, llm_error, _ = parse_events(events_file)
+    if llm_error or rc != 0:
+        raise TaskError(f"preflight failed: {llm_error or f'pi exit code {rc}'}")
+    return parse_preflight(text)
+
+
+def _show_spec(spec: dict, out: IO[str]) -> None:
+    w = out.write
+    w("\n== Refined task ==\n" + spec["refined_prompt"] + "\n")
+    for label, key in (("Scope", "scope"), ("Out of scope", "out_of_scope"), ("Limits", "limits")):
+        if spec[key]:
+            w(f"\n{label}: {spec[key]}\n")
+    for label, key in (("Done when", "done_criteria"), ("Assumptions", "assumptions")):
+        if spec[key]:
+            w(f"\n{label}:\n" + "".join(f"  - {v}\n" for v in spec[key]))
+
+
+def preflight(task_id: str, prompt: str, opts: dict, inp: IO[str] = sys.stdin,
+              out: IO[str] = sys.stderr) -> Path | None:
+    """Ask the user before the run. Returns preflight/<id>/ holding preflight.json, or
+    None when the user chose to run the original prompt after a failed pass.
+    Raises PreflightCancelled when the user says no."""
+    work = preflight_dir(task_id)
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    (work / "owner.json").write_text(json.dumps(owner_marker()))  # for reap_sandboxes
+    if TRACE is not None:  # quiet CLI: command traces stay with the preflight
+        set_trace_log(work / "orchestrator.log")
+
+    def ask(question: str) -> str:
+        out.write(question)
+        out.flush()
+        line = inp.readline()
+        if not line:
+            raise PreflightCancelled("no answer (input closed)")
+        return line.strip()
+
+    out.write("preflight: refining the request and preparing questions (Ctrl-C cancels)...\n")
+    out.flush()
+    try:
+        spec = run_preflight_pass(task_id, prompt, opts, work)
+    except (TaskError, RuntimeError, OSError, subprocess.SubprocessError) as exc:  # sandbox or LLM
+        out.write(f"preflight: {exc}\n")
+        if ask("Run with the original prompt, without preflight? [Y/n] ").lower() in ("n", "no"):
+            raise PreflightCancelled("cancelled by the user") from None
+        shutil.rmtree(work, ignore_errors=True)
+        return None
+    _show_spec(spec, out)
+    answers = []
+    for i, q in enumerate(spec["questions"], 1):
+        hint = f"\n   [Enter = {q['default']}]" if q["default"] else ""
+        a = ask(f"\nQ{i}. {q['question']}{hint}\n> ")
+        answers.append({"question": q["question"], "answer": a or q["default"] or "(no answer)"})
+    note = ""
+    while True:
+        c = ask("\nStart the run with this? [Y]es / [n]o / [e] add a note for the agent: ").lower()
+        if c in ("", "y", "yes"):
+            break
+        if c in ("n", "no"):
+            raise PreflightCancelled("cancelled by the user")
+        if c in ("e", "note"):
+            note = (note + "\n" + ask("Note: ")).strip()
+    (work / "preflight.json").write_text(json.dumps({
+        "original_prompt": prompt, "spec": spec, "answers": answers, "note": note,
+        "prompt": compose_preflight_prompt(prompt, spec, answers, note), "confirmed": time.time(),
+    }, indent=2, ensure_ascii=False))
+    out.write("preflight: confirmed; the run will not ask anything else.\n")
+    return work
+
+
+def adopt_preflight(task_id: str, prompt: str) -> tuple[str, Path] | None:
+    """(confirmed prompt, preflight dir) for `run --task-id`, None without a preflight."""
+    d = preflight_dir(task_id)
+    try:
+        data = json.loads((d / "preflight.json").read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise TaskError(f"unreadable preflight for task {task_id}: {exc}") from exc
+    if data.get("original_prompt") != prompt or not isinstance(data.get("prompt"), str):
+        raise TaskError(f"the preflight of task {task_id} was made for a different prompt")
+    return data["prompt"], d
+
+
+# --------------------------------------------------------------------------- CLI output
+#
+# `run --format text` (what ./agent uses on a terminal): a short header, then the
+# agent's report and the files that really changed, instead of the status JSON.
+
+class Style:
+    def __init__(self, color: bool) -> None:
+        self.color = color
+
+    def _sgr(self, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.color else text
+
+    def bold(self, t: str) -> str:
+        return self._sgr("1", t)
+
+    def dim(self, t: str) -> str:
+        return self._sgr("2", t)
+
+    def green(self, t: str) -> str:
+        return self._sgr("1;32", t)
+
+    def red(self, t: str) -> str:
+        return self._sgr("1;31", t)
+
+
+def _fmt_duration(seconds: float) -> str:
+    s = int(round(seconds))
+    return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def _fmt_tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def render_header(task_id: str, opts: dict, style: Style) -> str:
+    return style.dim(f"task {task_id} · {opts['profile']} profile · policy {opts['policy']} · "
+                     f"{opts['provider']} {opts['model']}")
+
+
+def render_result(st: dict, task_dir: Path, style: Style, max_files: int = 15) -> str:
+    """Human-readable end of a run: status line, agent report, changed files, where to look."""
+    tid, status = st.get("id", task_dir.name), st.get("status", "?")
+    ok = status == "done"
+    head = [style.green("✓ done") if ok else style.red(f"✗ {status}")]
+    progress = st.get("progress") or {}
+    elapsed = progress.get("elapsed_s")
+    if elapsed is None and st.get("finished") and st.get("started"):
+        elapsed = st["finished"] - st["started"]
+    if elapsed is not None:
+        head.append(_fmt_duration(elapsed))
+    if progress.get("turns"):
+        head.append(f"{progress['turns']} turns")
+    usage = st.get("usage") or {}
+    if usage.get("input") or usage.get("output"):
+        head.append(f"{_fmt_tokens(usage.get('input', 0))} tokens in / {_fmt_tokens(usage.get('output', 0))} out")
+    if st.get("subagents"):
+        head.append(f"{st['subagents']} subagent runs")
+    lines = ["", " · ".join(head)]
+    if st.get("error"):
+        lines.append(style.red("error: ") + _plain(str(st["error"]), 400))
+    summary = (st.get("summary") or "").strip()
+    if summary:
+        lines.append("")
+        for ln in summary.splitlines():
+            m = re.match(r"^#{1,6}\s+(.*)$", ln)
+            lines.append(style.bold(m.group(1)) if m else ln)
+    try:
+        rows = [ln.split("\t", 1) for ln in (task_dir / "changes.txt").read_text(encoding="utf-8").splitlines()
+                if "\t" in ln]
+    except OSError:
+        rows = None
+    lines.append("")
+    if rows is not None:
+        counts = st.get("changes") or {}
+        lines.append(style.bold(f"Files changed in the workspace ({len(rows)})")
+                     + (style.dim(f"  {counts.get('A', 0)} added, {counts.get('M', 0)} modified, "
+                                  f"{counts.get('D', 0)} deleted") if rows else ""))
+        lines += [f"  {op}  {path}" for op, path in rows[:max_files]]
+        if len(rows) > max_files:
+            lines.append(style.dim(f"  ... {len(rows) - max_files} more in results/tasks/{tid}/changes.txt"))
+    rel = f"results/tasks/{tid}"
+    lines += ["", style.dim(f"Workspace  {rel}/work/"), style.dim(f"Notes      ./agent artifacts {tid}"),
+              style.dim(f"Log        {rel}/orchestrator.log")]
+    return "\n".join(lines)
+
+
 # ----------------------------------------------------------------- live progress
 #
 # While `pi --mode json` runs, its event stream (events.jsonl) is tailed and folded
@@ -1900,11 +2232,11 @@ def reconcile_tasks() -> list[str]:
     return fixed
 
 
-SANDBOX_NAME_RE = re.compile(r"^(?:task|chat)-([a-f0-9]{12})$")
+SANDBOX_NAME_RE = re.compile(r"^(task|chat|pre)-([a-f0-9]{12})$")
 
 
 def reap_sandboxes() -> list[str]:
-    """Delete task-*/chat-* sandboxes no live task owns (left by a dead process).
+    """Delete task-*/chat-*/pre-* (preflight) sandboxes no live task owns (left by a dead process).
     Sandboxes of tasks still queued/running in a live process (e.g. a concurrent
     `docker compose exec ... run`) are kept. Returns the deleted names."""
     try:
@@ -1922,7 +2254,11 @@ def reap_sandboxes() -> list[str]:
         if not m:
             continue
         try:
-            st = read_status(DATA_DIR / "tasks" / m.group(1))
+            if m.group(1) == "pre":  # preflight: no status.json yet: preflight/<id>/owner.json
+                st = {"status": "running",
+                      "owner": json.loads((preflight_dir(m.group(2)) / "owner.json").read_text())}
+            else:
+                st = read_status(DATA_DIR / "tasks" / m.group(2))
         except (OSError, ValueError):
             st = {}
         if st.get("status") in ("queued", "running") and owner_alive(st.get("owner")):
@@ -1935,10 +2271,11 @@ def reap_sandboxes() -> list[str]:
 
 
 def sweep_stale(now: float | None = None) -> list[Path]:
-    """Serve startup: drop uploads and results/.incoming files older than UPLOAD_TTL."""
+    """Serve startup: drop uploads, results/.incoming files and preflights no run
+    adopted, older than UPLOAD_TTL."""
     cutoff = (now or time.time()) - UPLOAD_TTL
     removed = []
-    for d in (DATA_DIR / "uploads", DATA_DIR / ".incoming"):
+    for d in (DATA_DIR / "uploads", DATA_DIR / ".incoming", DATA_DIR / "preflight"):
         for item in d.glob("*") if d.is_dir() else []:
             try:
                 if item.lstat().st_mtime >= cutoff:
@@ -2148,8 +2485,9 @@ def main() -> None:
     sub.add_parser("serve")
     sub.add_parser("setup")
     sub.add_parser("config")
-    for cmd_name in ("run", "chat"):
-        r = sub.add_parser(cmd_name)
+    for cmd_name in ("run", "chat", "preflight"):
+        r = sub.add_parser(cmd_name, help="ask the user a few questions before `run --task-id` "
+                                          "(needs a terminal)" if cmd_name == "preflight" else None)
         r.add_argument("prompt", nargs="?" if cmd_name == "chat" else None, default="")
         r.add_argument("--profile")
         r.add_argument("--policy")
@@ -2160,6 +2498,11 @@ def main() -> None:
         r.add_argument("--input-tar", help="tar of input files: a path, or '-' for stdin (run only)")
         r.add_argument("--task-id", help="12 hex chars; lets the CLI wrapper find the task afterwards; "
                                          "adopts input staged by `stage --task-id`")
+        if cmd_name in ("run", "preflight"):
+            r.add_argument("--format", choices=("json", "text"), default="json",
+                           help="text: readable result, command traces only in the task's orchestrator.log")
+            r.add_argument("--no-color", action="store_true", help="text format without ANSI colours")
+            r.add_argument("--verbose", action="store_true", help="text format, but keep command traces on stderr")
         if cmd_name == "chat":
             r.add_argument("--live", action="store_true",
                            help="keep live/ snapshots of the workspace for the wrapper's live sync")
@@ -2189,6 +2532,10 @@ def main() -> None:
         for w in warnings:
             print(f"warning: {w}", file=sys.stderr)
         sys.exit(0)
+    quiet = getattr(a, "format", "json") == "text" and not a.verbose
+    if quiet:
+        set_trace_log(os.devnull)  # until the task (or preflight) dir exists
+    style = Style(color=not getattr(a, "no_color", True))
     ensure_gateway()  # CLI registration is cheap and idempotent; not persisted
 
     if a.cmd == "setup":
@@ -2206,6 +2553,27 @@ def main() -> None:
         st = run_task(review_id, prompt, opts, None, material)
         print(json.dumps(st, indent=2, ensure_ascii=False))
         sys.exit(0 if st["status"] == "done" and st.get("verdict") == "PASS" else 1)
+    elif a.cmd == "preflight":
+        try:
+            opts = resolve_options(a.profile, a.policy, a.model, a.thinking, a.provider)
+            if not a.prompt.strip():
+                raise TaskError("prompt is empty")
+            if not (a.task_id and ID_RE.match(a.task_id)):
+                raise TaskError("preflight needs --task-id (12 lowercase hex chars)")
+            if not sys.stdin.isatty():
+                raise TaskError("preflight needs a terminal (use `docker compose exec`, without -T)")
+            preflight(a.task_id, a.prompt, opts)
+        except TaskError as exc:
+            sys.exit(f"error: {exc}")
+        except (PreflightCancelled, KeyboardInterrupt) as exc:
+            # Nothing runs: drop the staged workspace and the preflight with it.
+            task_dir = DATA_DIR / "tasks" / a.task_id
+            if is_staged(task_dir):
+                shutil.rmtree(task_dir, ignore_errors=True)
+            shutil.rmtree(preflight_dir(a.task_id), ignore_errors=True)
+            print(f"\npreflight: {exc or 'cancelled'}; nothing was run", file=sys.stderr)
+            sys.exit(130)
+        sys.exit(0)
     elif a.cmd in ("run", "chat"):
         resume = getattr(a, "resume", None)
         resume_dir = None
@@ -2234,14 +2602,21 @@ def main() -> None:
             elif resume_dir is not None and not is_staged(task_dir):
                 stage_from_dir(task_id, resume_dir / "work")  # continue with the files it ended with
                 staged_here = True
+            prompt = a.prompt
+            confirmed = adopt_preflight(task_id, prompt) if a.cmd == "run" else None
+            if confirmed:
+                prompt = confirmed[0]
             try:
-                new_task(a.prompt, opts, a.repo, None, mode=a.cmd, task_id=task_id)
+                new_task(prompt, opts, a.repo, None, mode=a.cmd, task_id=task_id)
             except BaseException:
                 if staged_here:
                     shutil.rmtree(task_dir, ignore_errors=True)
                 raise
             if resume:
                 update_status(task_dir, resumed_from=resume)
+            if confirmed:  # kept with the task: questions, answers, original prompt
+                confirmed[1].rename(task_dir / "preflight")
+                update_status(task_dir, preflight=True)
         except TaskError as exc:
             sys.exit(f"error: {exc}")
         if a.cmd == "chat":
@@ -2254,10 +2629,19 @@ def main() -> None:
             print(f"\nchat {task_id}: {st['status']} - workspace: results/tasks/{task_id}/work/ "
                   f"session: results/tasks/{task_id}/session/", file=sys.stderr)
             sys.exit(0 if st["status"] == "done" else 1)
-        print(f"task {task_id}: profile={opts['profile']} policy={opts['policy']} "
-              f"provider={opts['provider']} model={opts['model']}", file=sys.stderr)
-        st = run_task(task_id, a.prompt, opts, a.repo)
-        print(json.dumps(st, indent=2, ensure_ascii=False))
+        if a.format == "text":
+            if quiet:
+                set_trace_log(task_dir / "orchestrator.log")
+            print(render_header(task_id, opts, style), file=sys.stderr)
+        else:
+            print(f"task {task_id}: profile={opts['profile']} policy={opts['policy']} "
+                  f"provider={opts['provider']} model={opts['model']}", file=sys.stderr)
+        st = run_task(task_id, prompt, opts, a.repo)
+        if a.format == "text":
+            set_trace_log(None)
+            print(render_result(st, task_dir, style))
+        else:
+            print(json.dumps(st, indent=2, ensure_ascii=False))
         sys.exit(0 if st["status"] == "done" else 1)
     else:
         reconcile_tasks()

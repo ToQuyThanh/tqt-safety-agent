@@ -1063,6 +1063,142 @@ class P3LivePushRoundTrip(Base):
         self.assertIn("0 conflicts, 0 failed; 2 of your edits sent to the agent", out)
 
 
+class QPreflight(Base):
+    SPEC = {"refined_prompt": "Goal: create hello.py that prints hi.", "scope": "hello.py only",
+            "out_of_scope": "", "done_criteria": ["python3 hello.py prints hi"], "limits": "2 fix rounds",
+            "assumptions": ["python 3"], "questions": [
+                {"question": "Python or shell?", "default": "Python"},
+                {"question": "Add a test?", "default": "no"},
+                "Commit?", {"question": "fourth (dropped)", "default": "x"}]}
+
+    def reply(self, text: str) -> None:
+        """Fake pi answers `text` as its only (last) assistant message."""
+        ev = self.tmp / "reply.jsonl"
+        ev.write_text(_ev("stop", text))
+        os.environ["FAKE_PI_SCRIPT"] = f"cat '{ev}'; exec >/dev/null"  # drop the fake's own reply
+
+    def run_preflight(self, tid: str, answers: str, prompt: str = "make hello"):
+        out = io.StringIO()
+        return o.preflight(tid, prompt, self.opts(), inp=io.StringIO(answers), out=out), out.getvalue()
+
+    def test_Q1_parse_tolerates_fence_and_caps_questions(self):
+        spec = o.parse_preflight("Sure:\n```json\n" + json.dumps(self.SPEC) + "\n```")
+        self.assertEqual(len(spec["questions"]), o.PREFLIGHT_MAX_QUESTIONS)
+        self.assertEqual(spec["questions"][2], {"question": "Commit?", "default": ""})
+        self.assertEqual(spec["done_criteria"], ["python3 hello.py prints hi"])
+        for bad in ("no json here", "[1, 2]", json.dumps({"scope": "x"})):
+            with self.assertRaises(o.TaskError):
+                o.parse_preflight(bad)
+
+    def test_Q2_confirmed_preflight_becomes_run_prompt(self):
+        tid = os.urandom(6).hex()
+        src = self.tmp / "in"
+        (src / "pkg").mkdir(parents=True)
+        (src / "pkg" / "a.py").write_text("x")
+        with tarfile.open(self.tmp / "in.tar", "w") as t:
+            t.add(src, arcname=".")
+        with open(self.tmp / "in.tar", "rb") as f:
+            o.stage_input(tid, f)
+        self.reply(json.dumps(self.SPEC))
+        # Q1: Enter = default, Q2: own answer, Q3: Enter (no default), then a note, then yes.
+        d, shown = self.run_preflight(tid, "\nyes please\n\ne\nkeep it tiny\ny\n")
+        self.assertIn("Goal: create hello.py", shown)
+        self.assertFalse(self.box(f"pre-{tid}").exists(), "preflight sandbox not deleted")
+        req = json.loads((self.fake / "pi-args.jsonl").read_text().splitlines()[-1])[-1]
+        self.assertIn("PREFLIGHT MODE", req)
+        self.assertIn("pkg/a.py", req)
+        data = json.loads((d / "preflight.json").read_text())
+        self.assertEqual([a["answer"] for a in data["answers"]], ["Python", "yes please", "(no answer)"])
+        self.assertEqual(data["note"], "keep it tiny")
+        final = data["prompt"]
+        for part in (o.PREFLIGHT_HEADING, "Goal: create hello.py", "<<<\nmake hello\n>>>",
+                     "A: yes please", "Note from the user: keep it tiny", "python3 hello.py prints hi"):
+            self.assertIn(part, final)
+        # `run --task-id` adopts it: the task prompt is the confirmed one, the dir moves along.
+        os.environ["FAKE_PI_SCRIPT"] = "true"
+        proc = self.cli("run", "make hello", "--task-id", tid)
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, err.decode()[-2000:])
+        tdir = self.data / "tasks" / tid
+        self.assertEqual((tdir / "prompt.txt").read_text(), final)
+        self.assertTrue((tdir / "preflight" / "preflight.json").is_file())
+        self.assertFalse(o.preflight_dir(tid).exists())
+        self.assertTrue(self.status(tid).get("preflight"))
+        self.assertEqual(json.loads((self.fake / "pi-args.jsonl").read_text().splitlines()[-1])[-1], final)
+
+    def test_Q3_cancel_and_mismatched_prompt(self):
+        tid = os.urandom(6).hex()
+        self.reply(json.dumps(self.SPEC))
+        with self.assertRaises(o.PreflightCancelled):
+            self.run_preflight(tid, "\n\n\nn\n")
+        with self.assertRaises(o.PreflightCancelled):  # input closed mid-way
+            self.run_preflight(tid, "\n")
+        self.run_preflight(tid, "\n\n\ny\n")
+        with self.assertRaises(o.TaskError):
+            o.adopt_preflight(tid, "a different prompt")
+        self.assertIsNone(o.adopt_preflight(os.urandom(6).hex(), "make hello"))
+
+    def test_Q4_failed_pass_offers_original_prompt(self):
+        tid = os.urandom(6).hex()
+        self.reply("not json")
+        d, shown = self.run_preflight(tid, "\n")
+        self.assertIsNone(d)
+        self.assertIn("not a JSON object", shown)
+        self.assertFalse(o.preflight_dir(tid).exists())
+        with self.assertRaises(o.PreflightCancelled):
+            self.run_preflight(tid, "n\n")
+        self.reply(json.dumps(self.SPEC))  # a good reply, but the sandbox setup fails
+        os.environ["FAKE_FAIL"] = "mkdir"
+        d, shown = self.run_preflight(tid, "y\n")
+        self.assertIsNone(d)
+        self.assertIn("Run with the original prompt", shown)
+
+    def test_Q5_reaper_keeps_live_preflight_and_reaps_dead_one(self):
+        live, dead = os.urandom(6).hex(), os.urandom(6).hex()
+        for tid, owner in ((live, o.owner_marker()), (dead, {"pid": 1, "start": "0", "boot": "x"})):
+            self.make_box(f"pre-{tid}")
+            o.preflight_dir(tid).mkdir(parents=True)
+            (o.preflight_dir(tid) / "owner.json").write_text(json.dumps(owner))
+        self.assertEqual(o.reap_sandboxes(), [f"pre-{dead}"])
+        self.assertTrue(self.box(f"pre-{live}").exists())
+
+
+class RTextOutput(Base):
+    def test_R1_text_format_is_readable_and_quiet(self):
+        os.environ["FAKE_PI_SCRIPT"] = "echo hi > hello.py"
+        tid = os.urandom(6).hex()
+        proc = self.cli("run", "make hello", "--task-id", tid, "--format", "text", "--no-color")
+        out, err = proc.communicate(timeout=60)
+        out, err = out.decode(), err.decode()
+        self.assertEqual(proc.returncode, 0, err[-2000:])
+        self.assertNotIn("+ openshell", err, "command traces should go to orchestrator.log")
+        self.assertIn(f"task {tid} · default profile", err)
+        self.assertFalse(out.lstrip().startswith("{"), out)
+        for part in ("✓ done", "fake done", "Files changed in the workspace (1)", "  A  hello.py",
+                     f"results/tasks/{tid}/work/"):
+            self.assertIn(part, out)
+        self.assertNotIn("\033[", out)
+        log = (self.data / "tasks" / tid / "orchestrator.log").read_text()
+        self.assertIn("+ openshell sandbox create", log)
+        # default stays JSON for scripts
+        proc = self.cli("run", "make hello", "--task-id", os.urandom(6).hex())
+        out, _ = proc.communicate(timeout=60)
+        self.assertEqual(json.loads(out)["status"], "done")
+
+    def test_R2_render_failed_result(self):
+        tdir = self.data / "tasks" / "abcabcabcabc"
+        tdir.mkdir(parents=True)
+        st = {"id": "abcabcabcabc", "status": "failed", "error": "LLM error: 429 quota",
+              "summary": "## Result\nNot done.", "progress": {"elapsed_s": 75, "turns": 2},
+              "usage": {"input": 12345, "output": 67}}
+        text = o.render_result(st, tdir, o.Style(False))
+        for part in ("✗ failed · 1m 15s · 2 turns · 12.3k tokens in / 67 out", "error: LLM error: 429 quota",
+                     "\nResult\nNot done."):
+            self.assertIn(part, text)
+        self.assertNotIn("Files changed", text)  # no changes.txt: the run failed early
+        self.assertIn("\033[1;31m", o.render_result(st, tdir, o.Style(True)))
+
+
 class FakeTTY:
     def isatty(self) -> bool:
         return True

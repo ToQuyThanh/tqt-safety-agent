@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # CLI wrapper around the orchestrator container.
 #
-#   ./agent run "<prompt>" [options]        run a task and wait for it
+#   ./agent run "<prompt>" [options]        run a task and wait for it. On a terminal it
+#                                           first refines the prompt and asks up to 3
+#                                           questions (scope, done criteria, limits), then
+#                                           runs without asking anything else
+#       --yes, -y           run: skip those questions (also AGENT_PREFLIGHT=0, or no terminal)
+#       --json              run: print the final status as JSON (the default when stdout is
+#                           not a terminal); on a terminal the result is shown as text and
+#                           command traces go to results/tasks/<id>/orchestrator.log
+#                           (AGENT_VERBOSE=1 keeps them on screen; NO_COLOR=1: no colours)
 #   ./agent chat ["<first prompt>"] [options]  interactive pi TUI in a sandbox
 #       --workspace DIR     contents of DIR become the workspace (/sandbox/work, a git repo
 #                           whose first commit is the upload); the agent's changes are synced
@@ -553,7 +561,7 @@ case "$cmd" in
           SYNC_RESULTS_DIR=${AGENT_RESULTS_DIR:-results} _live_all_files=${AGENT_ALL_FILES:-0}
           _live_start "$@"; src=0; _live_finish || src=$?; exit $src ;;
   run|chat)
-    workspace=""; sync=1; all_files=0; resume=""; inputs=(); input_names=(); pass=()
+    workspace=""; sync=1; all_files=0; resume=""; inputs=(); input_names=(); pass=(); ask=1; json=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --workspace) [ -d "${2:-}" ] || die "--workspace needs an existing directory"
@@ -562,6 +570,8 @@ case "$cmd" in
                      inputs+=("$2"); input_names+=("$(basename "$2")"); shift 2 ;;
         --no-sync)   sync=0; shift ;;
         --all-files) all_files=1; shift ;;
+        --yes|-y)    ask=0; shift ;;
+        --json)      json=0; [ "$cmd" = run ] && json=1; shift ;;
         --resume)    case ${2:-} in ''|*[!A-Za-z0-9_-]*) die "--resume needs a task id" ;; esac
                      resume=$2; pass+=("$1" "$2"); shift 2 ;;
         *)           pass+=("$1"); shift ;;
@@ -646,12 +656,25 @@ case "$cmd" in
     if [ $live -eq 1 ]; then _live_start "$id" "$workspace" ${input_names[@]+"${input_names[@]}"}; fi
     if [ "$cmd" = chat ]; then orch_tty chat "${pass[@]}" || rc=$?
     else
+      # Preflight: questions before the run, none during it (prompt-refiner +
+      # autorun-preflight skills). Needs a terminal; on cancel nothing runs (exit 130).
+      # Readable output on a terminal; JSON for scripts, pipes and --json.
+      fmt=()
+      if [ $json -eq 0 ] && [ -t 1 ]; then
+        fmt=(--format text)
+        if [ -n "${NO_COLOR:-}" ]; then fmt+=(--no-color); fi
+        if [ "${AGENT_VERBOSE:-0}" = 1 ]; then fmt+=(--verbose); fi
+      fi
+      if [ $ask -eq 1 ] && [ "${AGENT_PREFLIGHT:-1}" != 0 ] && [ -t 0 ] && [ -t 1 ]; then
+        orch_tty preflight "${pass[@]}" ${fmt[@]+"${fmt[@]}"} || rc=$?
+        [ "$rc" -eq 0 ] || exit "$rc"
+      fi
       # Progress lines on stderr while the task runs (AGENT_PROGRESS=0: off); the final
       # status JSON still goes to stdout.
       if [ "${AGENT_PROGRESS:-1}" != 0 ]; then
         _progress_loop "$id" 0 < /dev/null & _progress_pid=$!
       fi
-      orch run "${pass[@]}" </dev/null || rc=$?
+      orch run "${pass[@]}" ${fmt[@]+"${fmt[@]}"} </dev/null || rc=$?
       _progress_stop
     fi
     src=0
