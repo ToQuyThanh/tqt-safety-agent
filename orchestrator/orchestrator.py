@@ -116,6 +116,25 @@ class TaskError(ValueError):
     """Invalid task request (reported as HTTP 400 / CLI error)."""
 
 
+NOT_UTF8_HINT = ("contains bytes that are not valid UTF-8 (usually a console that is not "
+                 "UTF-8, e.g. Windows cp1252/cp1258); switch it to UTF-8 (`chcp 65001`) and try again")
+
+
+def is_utf8(text: str) -> bool:
+    """False if `text` holds lone surrogates: bytes Python decoded with surrogateescape
+    (argv, a TTY) because they were not UTF-8. Writing them out as UTF-8 would crash."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def check_utf8(text: str, what: str) -> None:
+    if not is_utf8(text):
+        raise TaskError(f"{what} {NOT_UTF8_HINT}")
+
+
 # Command traces ("+ ...") and the output of openshell itself. None = stderr. A CLI
 # `run`/`preflight` with --format text points it at the task's orchestrator.log, so
 # the terminal shows only progress and the result.
@@ -1126,6 +1145,7 @@ def new_task(prompt: str, opts: dict, repo: str | None = None, upload_id: str | 
         raise TaskError(f"unknown upload_id {upload_id!r}")
     if task_id is not None and not ID_RE.match(task_id):
         raise TaskError("task id must be 12 lowercase hex chars")
+    check_utf8(prompt, "prompt")
     task_id = task_id or uuid.uuid4().hex[:12]
     task_dir = DATA_DIR / "tasks" / task_id
     staged = task_dir / "input"
@@ -1804,10 +1824,14 @@ def preflight(task_id: str, prompt: str, opts: dict, inp: IO[str] = sys.stdin,
     def ask(question: str) -> str:
         out.write(question)
         out.flush()
-        line = inp.readline()
-        if not line:
-            raise PreflightCancelled("no answer (input closed)")
-        return line.strip()
+        while True:
+            line = inp.readline()
+            if not line:
+                raise PreflightCancelled("no answer (input closed)")
+            if is_utf8(line):
+                return line.strip()
+            out.write(f"preflight: that answer {NOT_UTF8_HINT}\n{question}")
+            out.flush()
 
     out.write("preflight: refining the request and preparing questions (Ctrl-C cancels)...\n")
     out.flush()
@@ -1837,7 +1861,7 @@ def preflight(task_id: str, prompt: str, opts: dict, inp: IO[str] = sys.stdin,
     (work / "preflight.json").write_text(json.dumps({
         "original_prompt": prompt, "spec": spec, "answers": answers, "note": note,
         "prompt": compose_preflight_prompt(prompt, spec, answers, note), "confirmed": time.time(),
-    }, indent=2, ensure_ascii=False))
+    }, indent=2, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")  # never lose the Q&A
     out.write("preflight: confirmed; the run will not ask anything else.\n")
     return work
 
@@ -2558,6 +2582,7 @@ def main() -> None:
             opts = resolve_options(a.profile, a.policy, a.model, a.thinking, a.provider)
             if not a.prompt.strip():
                 raise TaskError("prompt is empty")
+            check_utf8(a.prompt, "prompt")  # before the sandbox and the questions
             if not (a.task_id and ID_RE.match(a.task_id)):
                 raise TaskError("preflight needs --task-id (12 lowercase hex chars)")
             if not sys.stdin.isatty():

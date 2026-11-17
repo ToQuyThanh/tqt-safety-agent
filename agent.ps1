@@ -698,6 +698,7 @@ $listPath = $null
 $liveProc = $null
 $progressProc = $null
 $savedEncoding = $null
+$savedInputEncoding = $null
 $liveLog = $null
 $chatReturned = $false
 $rc = 0
@@ -788,6 +789,14 @@ try {
         # Preflight: questions before the run, none during it (prompt-refiner +
         # autorun-preflight skills). Needs a console; on cancel nothing runs (exit 130).
         if ($ask -and $env:AGENT_PREFLIGHT -ne '0' -and $console) {
+            # Answers are typed into the container's TTY: send them as UTF-8, or a non-UTF-8
+            # console (cp1252/cp1258) turns Vietnamese text into bytes Python cannot write back.
+            $savedInputEncoding = [Console]::InputEncoding
+            try { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } catch { $savedInputEncoding = $null }
+            if (-not $savedEncoding) {
+                $savedEncoding = [Console]::OutputEncoding
+                [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+            }
             Invoke-Orchestrator (@('preflight') + $pass.ToArray() + $fmt)
             if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE; $chatReturned = $true; exit $rc }
         }
@@ -806,6 +815,7 @@ try {
 } finally {
     if ($progressProc -and -not $progressProc.HasExited) { try { $progressProc.Kill() } catch { } }
     if ($savedEncoding) { [Console]::OutputEncoding = $savedEncoding }
+    if ($savedInputEncoding) { try { [Console]::InputEncoding = $savedInputEncoding } catch { } }
     if ($tarPath) { Remove-Item -LiteralPath $tarPath -Force -ErrorAction SilentlyContinue }
     if ($listPath) { Remove-Item -LiteralPath $listPath -Force -ErrorAction SilentlyContinue }
     if ($liveProc -and -not $liveProc.HasExited -and -not $chatReturned) {
