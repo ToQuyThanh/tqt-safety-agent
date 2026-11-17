@@ -865,6 +865,35 @@ class P1IncrementalPull(Base):
             self.assertEqual(self.files(work), {**expect, "z.txt": "z"})
             self.assertEqual(self.gen(), 0)
 
+    def test_P1_quiet_pull_logs_only_and_never_reads_stdin(self):
+        """Issue #6: the chat mirror must not print over pi's TUI nor share its stdin."""
+        log = self.tdir / "stderr.log"
+        calls = []
+        real_popen = o.subprocess.Popen
+
+        def spy(args, *a, **kw):
+            if args and args[0] == "openshell":
+                calls.append(kw.get("stdin"))
+            return real_popen(args, *a, **kw)
+
+        self.seed()
+        with unittest.mock.patch.object(o.subprocess, "Popen", spy):
+            self.assertTrue(o.pull_work(self.name, self.tdir, log=log, quiet=True))
+            (self.work / "a.txt").write_text("a2")
+            self.assertTrue(o.pull_work(self.name, self.tdir, log=log, quiet=True))  # incremental
+            (self.tdir / "work" / "d" / "b.txt").unlink()  # forces the full-pull fallback
+            self.assertTrue(o.pull_work(self.name, self.tdir, log=log, quiet=True))
+            self.assertTrue(o.pull_dir(self.name, self.tmp / "sess", log=log, quiet=True))
+            self.assertFalse(o.pull_dir("chat-missing", self.tmp / "gone", log=log, quiet=True))
+        self.err.flush()
+        self.assertNotIn("+ pull", (self.tmp / "orchestrator-stderr.log").read_text())
+        text = log.read_text()
+        self.assertIn("changed path(s)", text)
+        self.assertIn("falling back to a full pull", text)
+        self.assertIn("+ pull chat-missing:/sandbox/work failed", text)
+        self.assertTrue(calls)
+        self.assertTrue(all(c == subprocess.DEVNULL for c in calls), calls)
+
     def test_P1_symlinked_dir_in_previous_pull_is_not_followed(self):
         self.seed()
         self.pull()
