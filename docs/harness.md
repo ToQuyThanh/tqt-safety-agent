@@ -134,10 +134,34 @@ tests/harness/run.sh
 
 ### Giới hạn context/output của Gemini 4
 
-`models.json` **chưa đặt** `contextWindow`/`maxTokens` cho `gemini-4-hydrogen`/`gemini-4-carbon`, nên pi dùng
-mặc định `128000`/`16384` (`docs/models-configuration.md`). TODO(verify): chưa xác minh được giới hạn thật.
-API metadata của Vertex (`GET .../publishers/google/models/<id>`) trả `401 API keys are not supported by this API`
-với `GOOGLE_CLOUD_API_KEY`; AI Studio `models.get` (trả `inputTokenLimit`/`outputTokenLimit`) cần `GEMINI_API_KEY`
-mà `.env` hiện để trống. Khi có giá trị đã kiểm chứng thì thêm `"contextWindow"`, `"maxTokens"` vào từng model.
-Hệ quả của giới hạn mặc định: câu trả lời dài có thể bị cắt với `stopReason: "length"`; extension subagent
-coi trường hợp này là `failed`.
+Context window của mọi model đang dùng là ~1M token (`pi --list-models` với `models.json` của repo):
+
+| Model | Context | Max output | Nguồn |
+|---|---|---|---|
+| `gemini-4-hydrogen`, `gemini-4-carbon` | 1.0M | 16.4K | `"contextWindow": 1048576` trong `models.json` (cả `google-vertex` và `google`) |
+| `gemini-4-argon` | 1.0M | 65.5K (Vertex) / 32.8K (AI Studio) | catalog có sẵn của pi 1.5.2 |
+| `deepseek-flash`, `deepseek-v4-pro` | 1M | 384K | catalog có sẵn của pi 1.5.2 |
+
+Hydrogen/Carbon là model khai báo thêm trong `models.json`, nên khi thiếu `contextWindow` pi lấy mặc định `128000`
+(`docs/models-configuration.md`). Con số 1M lấy theo người vận hành và khớp với Argon trong catalog; metadata
+API của Vertex không dùng được với API key (`401 API keys are not supported by this API`).
+TODO(verify): `maxTokens` của Hydrogen/Carbon vẫn là mặc định `16384`, vì chưa có giới hạn output đã kiểm chứng.
+Câu trả lời dài có thể bị cắt với `stopReason: "length"`; extension subagent coi trường hợp này là `failed`.
+
+Compaction chạy khi context gần `contextWindow - compaction.reserveTokens`. Với 1M thì phiên dài giữ được nhiều
+lịch sử hơn, nhưng mỗi request cũng gửi nhiều token input hơn trước khi compaction kích hoạt.
+
+### Prompt caching
+
+Caching đã bật mặc định và không cần cấu hình thêm:
+
+- **Gemini (Vertex / AI Studio):** dùng implicit caching phía Google. pi 1.5.2 không tạo `cachedContents` tường
+  minh; token cache trúng được báo trong `usage.cacheRead` (`cachedContentTokenCount`) và không bị tính là input.
+- **DeepSeek:** cache theo prefix tự động phía DeepSeek; pi đọc cache hit từ usage.
+- `PI_CACHE_RETENTION=long` chỉ có tác dụng với Anthropic/OpenAI, nên không đặt.
+- `cacheWarming` chỉ chạy khi model khai báo `promptCache` (thời gian sống của cache). Google không công bố con số
+  này cho implicit caching, và warming tốn thêm request, nên repo không khai báo.
+
+Cache chỉ trúng khi phần đầu prompt giữ nguyên (system prompt, tools, lịch sử cũ), nên turn đầu của một phiên
+luôn trượt. Số liệu từ các task trong `results/` (ngày 2026-11-17): Vertex Hydrogen có ~51% token input đọc từ
+cache, DeepSeek Flash ~72%.
