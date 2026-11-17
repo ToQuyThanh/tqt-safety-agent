@@ -29,6 +29,8 @@
 #   ./agent sync <task-id> <dir>           apply a task's changes to <dir> (3-way, safe);
 #                                          AGENT_RESULTS_DIR overrides the results dir
 #   ./agent status <task-id>               print status.json
+#   ./agent status <task-id> --follow      live progress until the task ends (also printed
+#                                          on stderr by `run`; AGENT_PROGRESS=0 turns it off)
 #   ./agent config                         list profiles, policies, providers, models
 #   ./agent logs <task-id>                 pi event stream (JSONL)
 #   ./agent shell                          shell in the orchestrator container
@@ -472,9 +474,62 @@ _live_cleanup() {
 }
 _live_pid="" _live_state="" _live_stamp0="" _live_all_files=0
 
+# Live progress (issue #14). The orchestrator folds pi's event stream into status.json:
+# top-level "state" (queued | running | retrying | done | failed | error) and
+# progress.line / progress.elapsed_s. status.json is indent=2 JSON and progress.line
+# never holds a quote or backslash, so plain sed reads them (no jq needed).
+# _st_get FILE INDENT KEY: string or number value of the key at that indent.
+_st_get() {
+  sed -n -e "s/^$2\"$3\": \"\([^\"]*\)\",\{0,1\}\$/\1/p" -e "s/^$2\"$3\": \([0-9.]*\),\{0,1\}\$/\1/p" "$1" | head -n 1
+}
+# _progress_loop TASK-ID FOLLOW: print a line whenever state or step changes (and every
+# AGENT_PROGRESS_HEARTBEAT s, default 30). FOLLOW=0 (inside `run`): stop at a final state
+# or when the wrapper is gone, printing nothing for it (run prints the final JSON).
+# FOLLOW=1 (`status --follow`): print the final line and "status: <state>", then return.
+_progress_loop() {
+  local f="results/tasks/$1/status.json" follow=$2 iv=${AGENT_PROGRESS_INTERVAL:-1}
+  local beat=${AGENT_PROGRESS_HEARTBEAT:-30} wrapper=$$ state line el final prev="" last=$SECONDS
+  while :; do
+    if [ -f "$f" ]; then
+      state=$(_st_get "$f" "  " state)
+      [ -n "$state" ] || state=$(_st_get "$f" "  " status)  # tasks from before issue #14
+      line=$(_st_get "$f" "    " line); el=$(_st_get "$f" "    " elapsed_s); el=${el%.*}
+      case $state in done|failed|error) final=1 ;; *) final=0 ;; esac
+      if [ "$final" -eq 0 ] || [ "$follow" = 1 ]; then
+        if [ "$state|$line" != "$prev" ] || [ $((SECONDS - last)) -ge "$beat" ]; then
+          if [ -n "$el" ]; then el=$(printf '%02d:%02d' $((el / 60)) $((el % 60))); else el="--:--"; fi
+          printf '[%s] %-8s %s\n' "$el" "$state" "$line" >&2
+          prev="$state|$line" last=$SECONDS
+        fi
+      fi
+      if [ "$final" -eq 1 ]; then
+        if [ "$follow" = 1 ]; then echo "status: $state"; fi
+        return 0
+      fi
+    fi
+    if [ "$follow" != 1 ] && ! kill -0 "$wrapper" 2>/dev/null; then return 0; fi
+    sleep "$iv"
+  done
+}
+_progress_stop() {
+  if [ -n "$_progress_pid" ]; then
+    kill "$_progress_pid" 2>/dev/null || true; wait "$_progress_pid" 2>/dev/null || true
+    _progress_pid=""
+  fi
+}
+_progress_pid=""
+
 cmd=${1:-}; shift || true
 case "$cmd" in
-  status) [ -n "${1:-}" ] || die "usage: ./agent status <task-id>"; cat "results/tasks/$1/status.json" ;;
+  status) follow=0 tid=""
+          for a in "$@"; do
+            case $a in -f|--follow) follow=1 ;; *) tid=$a ;; esac
+          done
+          [ -n "$tid" ] || die "usage: ./agent status <task-id> [--follow]"
+          if [ $follow -eq 0 ]; then cat "results/tasks/$tid/status.json"; exit; fi
+          case $tid in *[!A-Za-z0-9_-]*) die "bad task id '$tid'" ;; esac
+          [ -f "results/tasks/$tid/status.json" ] || die "no such task: results/tasks/$tid/status.json"
+          _progress_loop "$tid" 1 ;;
   logs)   [ -n "${1:-}" ] || die "usage: ./agent logs <task-id>"; cat "results/tasks/$1/events.jsonl" ;;
   sync)   [ -n "${2:-}" ] || die "usage: ./agent sync <task-id> <dir>"
           src=0; SYNC_RESULTS_DIR=${AGENT_RESULTS_DIR:-results} sync_back "$1" "$2" || src=$?
@@ -547,7 +602,7 @@ case "$cmd" in
       _live_stamp0=$(mktemp "${TMPDIR:-/tmp}/agent-stamp.XXXXXX"); _live_all_files=$all_files
     fi
     list=""
-    trap '_live_cleanup; if [ -n "$list" ]; then rm -f "$list"; fi' EXIT
+    trap '_progress_stop; _live_cleanup; if [ -n "$list" ]; then rm -f "$list"; fi' EXIT
     trap 'exit 130' INT; trap 'exit 143' TERM
     rc=0
     if [ -n "$workspace" ] || [ ${#inputs[@]} -gt 0 ]; then
@@ -590,7 +645,15 @@ case "$cmd" in
     fi
     if [ $live -eq 1 ]; then _live_start "$id" "$workspace" ${input_names[@]+"${input_names[@]}"}; fi
     if [ "$cmd" = chat ]; then orch_tty chat "${pass[@]}" || rc=$?
-    else orch run "${pass[@]}" </dev/null || rc=$?; fi
+    else
+      # Progress lines on stderr while the task runs (AGENT_PROGRESS=0: off); the final
+      # status JSON still goes to stdout.
+      if [ "${AGENT_PROGRESS:-1}" != 0 ]; then
+        _progress_loop "$id" 0 < /dev/null & _progress_pid=$!
+      fi
+      orch run "${pass[@]}" </dev/null || rc=$?
+      _progress_stop
+    fi
     src=0
     if [ $live -eq 1 ]; then
       echo "" >&2

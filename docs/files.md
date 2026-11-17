@@ -58,7 +58,7 @@ Kết quả nằm ở:
 
 ```
 results/tasks/<id>/
-├── status.json     trạng thái, model/policy/profile, summary, usage (token, cost)
+├── status.json     trạng thái (+ tiến độ live: state, progress), model/policy/profile, summary, usage (token, cost)
 ├── events.jsonl    toàn bộ event của pi (tool call, message…) để audit
 ├── stderr.log      stderr của pi + cảnh báo của tar khi kéo kết quả về (file không đọc được bị bỏ qua)
 ├── input/          workspace TRƯỚC khi agent chạy (base để so sánh / merge)
@@ -72,6 +72,34 @@ results/tasks/<id>/
 
 Xem agent đã đổi gì: `cat results/tasks/<id>/changes.patch`. Kiểm tra lại kết quả bằng
 `./agent review <id>`, xem [subagents.md](subagents.md#working-files-và-review-lại).
+
+### Theo dõi tiến độ
+
+Trong lúc `pi --mode json` chạy, orchestrator đọc event stream (`events.jsonl`) khoảng mỗi giây
+(`PROGRESS_POLL_SECONDS`) và ghi vào `status.json`:
+
+- `state`: `queued` / `running` / `retrying` (pi đang tự retry lỗi LLM, vd. 429) / `done` / `failed` / `error`.
+  `status` giữ nguyên các giá trị cũ (`queued/running/done/failed/error`; lúc retry vẫn là `running`), nên
+  client cũ đang poll `status` không bị ảnh hưởng.
+- `progress`: `step` (bước hiện tại, vd. `turn 3: running bash`, `retrying (1/3) in 2s: 429 ...`,
+  `saving workspace and session`), `tools_running`, `turns`, `tool_calls`, `tool_errors`, `retries`,
+  `retry` (lần thử, độ trễ, lỗi), `tokens` (`input`/`output`/`total`/`cost`), `elapsed_s`, `settled`
+  và `line` (một dòng tóm tắt cho CLI).
+
+Pi kết thúc thật sự ở event `agent_settled`; `agent_end` chỉ đóng một lượt chạy (sau đó pi có thể còn retry).
+
+`./agent run` in một dòng tiến độ ra stderr mỗi khi bước thay đổi (và mỗi 30 s), JSON kết quả cuối vẫn ra stdout:
+
+```
+[00:03] running  preparing sandbox
+[00:09] running  turn 1: running write | turns 1, tool calls 1, tokens 2.1k in / 85 out
+[00:14] retrying retrying (1/3) in 2s: 429 RESOURCE_EXHAUSTED ... | turns 2, tool calls 2, ...
+```
+
+Theo dõi một task đang chạy từ terminal khác: `./agent status <id> --follow` (in tiến độ tới khi xong,
+rồi `status: <state>`). `./agent status <id>` không có `--follow` vẫn in nguyên `status.json`.
+`AGENT_PROGRESS=0` tắt dòng tiến độ của `run`; `AGENT_PROGRESS_INTERVAL` (giây, mặc định 1) và
+`AGENT_PROGRESS_HEARTBEAT` (mặc định 30) chỉnh tần suất. `agent.ps1` có cùng hành vi.
 
 ### Đồng bộ ngược về `--workspace`
 
@@ -188,7 +216,7 @@ curl -X POST $API/tasks -d '{
 **Bước 3: theo dõi và lấy kết quả**:
 
 ```bash
-curl $API/tasks/b373cdc6e26a                       # status: queued/running/done/failed/error
+curl $API/tasks/b373cdc6e26a                       # status: queued/running/done/failed/error; state (+ retrying), progress
 curl $API/tasks/b373cdc6e26a/events                # event JSONL của pi
 curl $API/tasks/b373cdc6e26a/changes                # danh sách A/M/D
 curl -o out.tar.gz $API/tasks/b373cdc6e26a/output.tar.gz && tar -xzf out.tar.gz   # = work/

@@ -64,6 +64,13 @@ if [ $live -eq 1 ]; then
   printf base > "$L/000000/f.txt"; printf agent > "$L/000001/f.txt"
   printf 'M\tf.txt\n' > "$L/000001.changes"; echo 1 > "$L/DONE"
 fi
+if [ "$FAKE_MODE" = progress ]; then  # status.json as the orchestrator writes it (issue #14)
+  st() { printf '{\n  "id": "%s",\n  "status": "%s",\n  "state": "%s",\n  "progress": {\n    "elapsed_s": %s,\n    "line": "%s"\n  }\n}\n' \
+           "$id" "$1" "$2" "$3" "$4" > "$t/status.json.tmp" && mv "$t/status.json.tmp" "$t/status.json"; }
+  st running running 1.2 "turn 1: running bash | turns 1, tool calls 1"; sleep 0.6
+  st running retrying 63.0 "retrying (1/3) in 2s: 429 quota | turns 1, retries 1"; sleep 0.6
+  st "done" "done" 65 "done | turns 1"; printf '{\n  "status": "done"\n}\n'
+fi
 [ "$FAKE_MODE" = taskfail ] && exit 1
 exit 0
 EOF
@@ -77,12 +84,45 @@ agent_case() {
   local cmd=$1 mode=$2; shift 2
   mkdir -p "$C/bin/results"; cp "$AGENT" "$C/bin/agent"
   FAKE_MODE=$mode FAKE_RESULTS="$C/bin/results" FAKE_UPLOAD="$C/uploaded.txt" FAKE_ARGS="$C/args.txt" \
-    AGENT_LIVE_INTERVAL=0.1 PATH="$TMP/fakebin:$PATH" "$C/bin/agent" "$cmd" "prompt" "$@" > "$C/out" 2>&1 < /dev/null
+    AGENT_LIVE_INTERVAL=0.1 AGENT_PROGRESS_INTERVAL=0.1 PATH="$TMP/fakebin:$PATH" "$C/bin/agent" "$cmd" "prompt" "$@" > "$C/out" 2>&1 < /dev/null
   RC=$?
 }
 last_id() { sed -n 's/.*--task-id \([0-9a-f]*\).*/\1/p' "$C/args.txt" | tail -1; }
 
 # ------------------------------------------------------------------ tests
+t_P1_run_prints_progress_before_result() {
+  new_case p1
+  run_case progress
+  rc_is 0
+  out_has "[00:01] running  turn 1: running bash | turns 1, tool calls 1"
+  out_has "[01:03] retrying retrying (1/3) in 2s: 429 quota"
+  local a b
+  a=$(grep -n "retrying (1/3)" "$C/out" | head -1 | cut -d: -f1)
+  b=$(grep -n '"status": "done"' "$C/out" | head -1 | cut -d: -f1)
+  { [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; } || bad "progress should come before the final status (lines $a, $b)"
+  grep -q '^\[.*\] done' "$C/out" && bad "run must not print a progress line for the final state"
+  AGENT_PROGRESS=0 run_case progress
+  grep -q 'retrying (1/3)' "$C/out" && bad "AGENT_PROGRESS=0 should silence progress"
+  return 0
+}
+
+t_P2_status_follow() {
+  new_case p2
+  local d="$C/bin/results/tasks/$ID" pid n=0
+  mkdir -p "$d"; cp "$AGENT" "$C/bin/agent"
+  # the prompt holds an escaped look-alike of the state key: only the real key counts
+  printf '{\n  "status": "running",\n  "state": "queued",\n  "prompt": "x\\n  \\"state\\": \\"done\\"",\n  "progress": {\n    "elapsed_s": 0.4,\n    "line": "queued"\n  }\n}\n' > "$d/status.json"
+  AGENT_PROGRESS_INTERVAL=0.1 "$C/bin/agent" status "$ID" --follow > "$C/out" 2>&1 & pid=$!
+  sleep 0.5
+  printf '{\n  "status": "done",\n  "state": "done",\n  "progress": {\n    "elapsed_s": 75.9,\n    "line": "done | turns 2"\n  }\n}\n' > "$d/status.json"
+  while kill -0 $pid 2>/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+  if kill -0 $pid 2>/dev/null; then kill $pid; bad "--follow did not stop at a final state"; fi
+  out_has "[00:00] queued   queued"; out_has "[01:15] done     done | turns 2"; out_has "status: done"
+  # without --follow: status.json printed as is (existing consumers)
+  "$C/bin/agent" status "$ID" > "$C/out2" 2>&1 || bad "status exit code"
+  cmp -s "$C/out2" "$d/status.json" || bad "plain status should print status.json as is"
+}
+
 t_C1_newline_row_cannot_delete() {
   new_case c1
   put "$I/README.md" keep; put "$W/README.md" keep; put "$WS/README.md" keep
