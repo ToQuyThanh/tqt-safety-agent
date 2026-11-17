@@ -13,6 +13,12 @@ your final report.
   servers and other long-lived processes in the background, and never wait on
   interactive input.
 - Files the user uploaded are in the workspace. Read them before acting on them.
+- The workspace is already a git repo. Its first commit, "workspace snapshot
+  (before task)", is exactly what the user uploaded. Use `git status` and
+  `git diff` to see what you changed. Do not run `git init`, and do not delete
+  or rewrite `.git` (no `rm -rf .git`, no history rewrites).
+- `.git` is never returned to the user, only the files are. Do not rely on
+  commits as deliverables.
 - Everything you leave in `/sandbox/work` is returned to the user when the task ends.
   Write deliverables there; put throwaway scratch files in `/tmp`.
 - Working files: plans, scan results, notes, command logs and anything a reviewer

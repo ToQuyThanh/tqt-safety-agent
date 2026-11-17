@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -82,6 +83,8 @@ if fail and any(fail in a for a in cmdv):
     print("injected failure", file=sys.stderr)
     sys.exit(255)
 if cmdv[0] == "pi":
+    with open(os.path.join(ROOT, "pi-args.jsonl"), "a") as f:
+        f.write(json.dumps(cmdv) + "\n")
     env["FAKE_PI_EVENT"] = json.dumps({"type": "message_end", "message": {
         "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "fake done"}],
         "usage": {"input": 1, "output": 2, "cost": {"total": 0}}}})
@@ -109,6 +112,8 @@ os.environ.update(PATH=f"{FAKE_BIN}:{os.environ['PATH']}", DATA_DIR=str(_BASE / 
                   HARNESS_DIR=str(REPO / "harness"), POLICY_DIR=str(REPO / "policies"),
                   PROVIDER_DIR=str(REPO / "providers"), DEFAULT_PROVIDER="vertex",
                   GOOGLE_CLOUD_API_KEY="fake-test-value", FAKE_OS_ROOT=str(_BASE / "os0"))
+# git in the fake sandbox must not see the developer's global config (signing, hooks).
+os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 for _k in ("GEMINI_API_KEY", "DEEPSEEK_API_KEY", "GOOGLE_CLOUD_PROJECT", "DEFAULT_MODEL"):
     os.environ.pop(_k, None)
 sys.path.insert(0, str(ORCH.parent))
@@ -124,10 +129,10 @@ class Base(unittest.TestCase):
         (self.fake / "boxes").mkdir(parents=True)
         self.saved = {k: getattr(o, k) for k in ("DATA_DIR", "MAX_PARALLEL", "SLOT_POLL", "OP_TIMEOUT",
                                                    "XFER_TIMEOUT", "TIMEOUT", "PI_TIMEOUT_GRACE",
-                                                   "UPLOAD_TTL")}
+                                                   "UPLOAD_TTL", "CHAT_SYNC_SECONDS")}
         o.DATA_DIR = self.data
         o.SLOT_POLL = 0.05
-        self.env_keys = ("FAKE_PI_SCRIPT", "FAKE_HANG", "FAKE_FAIL", "FAKE_PI_RC")
+        self.env_keys = ("FAKE_PI_SCRIPT", "FAKE_HANG", "FAKE_FAIL", "FAKE_PI_RC", "FAKE_TASK_DIR")
         for k in self.env_keys:
             os.environ.pop(k, None)
         os.environ["FAKE_OS_ROOT"] = str(self.fake)
@@ -478,6 +483,24 @@ class O7Reviews(Base):
         self.assertEqual(sorted(self.status(parent)["reviews"]), sorted(ids))
         self.assertEqual(len(ids), 3)
 
+    def test_O7_review_never_follows_workspace_symlinks(self):
+        # A symlink the agent left in work/ (e.g. to /proc/self/environ) must stay a
+        # link in the review input, never become a copy of an orchestrator-side file.
+        secret = self.tmp / "orchestrator-secret"
+        secret.write_text("KEY=real")
+        parent = o.new_task("x", self.opts())
+        pdir = self.data / "tasks" / parent
+        o.update_status(pdir, status="done")
+        (pdir / "work").mkdir()
+        (pdir / "work" / "leak").symlink_to(secret)
+        (pdir / "artifacts").mkdir()
+        (pdir / "artifacts" / "leak").symlink_to(secret)
+        (pdir / "changes.txt").write_text("")
+        review_id = o.new_review(parent, self.opts("review"))[0]
+        rdir = self.data / "tasks" / review_id
+        for p in (rdir / "input" / "leak", rdir / "review-input" / "artifacts" / "leak"):
+            self.assertTrue(p.is_symlink(), p)
+
 
 class O8Recover(Base):
     def test_O8_pull_restores_old_dir_left_by_crash(self):
@@ -503,7 +526,7 @@ class O9Uploads(Base):
         proc = self.cli("run", "copy", "--task-id", tid, "--input-tar", str(tar_path))
         out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, err.decode()[-2000:])
-        self.assertEqual(list((self.data / "uploads").iterdir()), [])
+        self.assertFalse((self.data / "uploads").exists(), "CLI input went through uploads/")
         tdir = self.data / "tasks" / tid
         self.assertEqual((tdir / "input" / "in.txt").read_text(), "data")
         self.assertEqual((tdir / "work" / "out.txt").read_text(), "data")
@@ -719,6 +742,414 @@ class I3Compose(Base):
         orch = text[text.index("  orchestrator:"):text.index("  sandbox-image:")]
         self.assertIn("http://127.0.0.1:3000/health", orch)
         self.assertRegex(orch, r"depends_on:\n      gateway:\n        condition: service_started")
+
+
+def _tar_bytes(src: Path, extra: list[tuple[tarfile.TarInfo, bytes | None]] = ()) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        t.add(src, arcname=".")
+        for info, data in extra:
+            t.addfile(info, io.BytesIO(data) if data is not None else None)
+    return buf.getvalue()
+
+
+def _ino(p: Path) -> tuple[int, int]:
+    st = os.lstat(p)
+    return st.st_dev, st.st_ino
+
+
+class FakeTTY:
+    def isatty(self) -> bool:
+        return True
+
+
+class P1IncrementalPull(Base):
+    """C: incremental pull with hard-link dedup, A: .git never pulled."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.name = "chat-incr"
+        self.work = self.make_box(self.name)
+        self.tdir = self.tmp / "task"
+        self.tdir.mkdir()
+
+    def pull(self) -> None:
+        self.assertTrue(o.pull_work(self.name, self.tdir, log=self.tdir / "stderr.log"),
+                        (self.tdir / "stderr.log").read_text() if (self.tdir / "stderr.log").exists() else "")
+
+    def gen(self) -> int:
+        return json.loads((self.tdir / ".pull-gen").read_text())["gen"]
+
+    def files(self, root: Path) -> dict[str, str]:
+        return {p: f.read_text() for p, f in o.tree_files(root).items()}
+
+    def seed(self) -> None:
+        w = self.work
+        (w / "d").mkdir()
+        (w / "sub" / "x").mkdir(parents=True)
+        (w / "empty").mkdir()
+        (w / ".git").mkdir()
+        (w / "node_modules").mkdir()
+        (w / "a.txt").write_text("a1")
+        (w / "d" / "b.txt").write_text("b")
+        (w / "keep.txt").write_text("keep")
+        (w / "sub" / "x" / "y.txt").write_text("y")
+        (w / ".git" / "HEAD").write_text("ref")
+        (w / "node_modules" / "m.js").write_text("m")
+        (w / "ln").symlink_to("a.txt")
+
+    def test_P1_incremental_reuses_inodes_and_applies_changes(self):
+        self.seed()
+        self.pull()  # no state yet: full pull, gen 0
+        work = self.tdir / "work"
+        self.assertEqual(self.gen(), 0)
+        self.assertEqual(self.files(work), {"a.txt": "a1", "d/b.txt": "b", "keep.txt": "keep", "sub/x/y.txt": "y"})
+        self.assertFalse((work / ".git").exists(), ".git pulled back")
+        self.assertFalse((work / "node_modules").exists())
+        b_ino = _ino(work / "d" / "b.txt")
+        old_a = self.tmp / "old-a"
+        os.link(work / "a.txt", old_a)  # another name for the pulled inode: must never change
+
+        w = self.work
+        (w / "a.txt").write_text("a2")
+        (w / "new.txt").write_text("new")
+        (w / "keep.txt").unlink()
+        (w / "sub").rename(w / "moved")  # files inside keep their ctime
+        (w / ".git" / "HEAD").write_text("changed")
+        self.pull()
+        self.assertEqual(self.gen(), 1)
+        self.assertEqual(self.files(work), {"a.txt": "a2", "d/b.txt": "b", "new.txt": "new",
+                                            "moved/x/y.txt": "y"})
+        self.assertEqual(_ino(work / "d" / "b.txt"), b_ino, "unchanged file re-transferred")
+        self.assertEqual(old_a.read_text(), "a1", "wrote through a hard link")
+        self.assertTrue((work / "ln").is_symlink())
+        self.assertEqual(os.readlink(work / "ln"), "a.txt")
+        self.assertTrue((work / "empty").is_dir())
+        self.assertFalse((work / ".git").exists())
+        changed = (self.box(self.name) / "sandbox" / ".pull" / "1.changed").read_bytes().split(b"\0")
+        self.assertIn(b"./a.txt", changed)
+        self.assertIn(b"./new.txt", changed)
+        self.assertIn(b"./moved/x/y.txt", changed)
+        self.assertNotIn(b"./d/b.txt", changed)
+        self.assertFalse(any(b".git" in c or b"node_modules" in c for c in changed), changed)
+        state = sorted(p.name for p in (self.box(self.name) / "sandbox" / ".pull").iterdir())
+        self.assertEqual(state, ["0.list", "0.stamp", "1.changed", "1.list", "1.stamp"])
+
+        a_ino = _ino(work / "a.txt")
+        self.pull()  # nothing changed: everything reused
+        self.assertEqual(self.gen(), 2)
+        self.assertEqual(_ino(work / "a.txt"), a_ino)
+        self.assertEqual((self.box(self.name) / "sandbox" / ".pull" / "2.changed").read_bytes(), b"")
+        self.assertEqual(self.files(work), {"a.txt": "a2", "d/b.txt": "b", "new.txt": "new",
+                                            "moved/x/y.txt": "y"})
+
+    def test_P1_falls_back_to_full_pull(self):
+        self.seed()
+        self.pull()
+        work = self.tdir / "work"
+        expect = self.files(work)
+        with self.subTest("local file missing"):
+            (work / "d" / "b.txt").unlink()  # local state no longer matches gen 0
+            self.pull()
+            self.assertEqual(self.files(work), expect)
+            self.err.flush()
+            self.assertIn("falling back to a full pull", (self.tmp / "orchestrator-stderr.log").read_text())
+        with self.subTest("sandbox state missing"):
+            shutil.rmtree(self.box(self.name) / "sandbox" / ".pull")
+            (self.work / "z.txt").write_text("z")
+            self.pull()
+            self.assertEqual(self.files(work), {**expect, "z.txt": "z"})
+        with self.subTest("state of another sandbox"):
+            (self.tdir / ".pull-gen").write_text(json.dumps({"sandbox": "chat-other", "gen": 5}))
+            self.pull()
+            self.assertEqual(self.files(work), {**expect, "z.txt": "z"})
+            self.assertEqual(self.gen(), 0)
+
+    def test_P1_symlinked_dir_in_previous_pull_is_not_followed(self):
+        self.seed()
+        self.pull()
+        work = self.tdir / "work"
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "b.txt").write_text("secret")
+        shutil.rmtree(work / "d")
+        (work / "d").symlink_to(outside)  # tampered previous pull: d -> outside
+        self.pull()  # incremental refuses (d is not a real dir), full pull restores
+        self.assertFalse((work / "d").is_symlink())
+        self.assertEqual((work / "d" / "b.txt").read_text(), "b")
+
+    def test_P1_failed_pull_keeps_work(self):
+        self.seed()
+        self.pull()
+        os.environ["FAKE_FAIL"] = "sort -z"  # every pull script fails in the sandbox
+        self.assertFalse(o.pull_work(self.name, self.tdir, log=self.tdir / "stderr.log"))
+        self.assertEqual(self.files(self.tdir / "work")["a.txt"], "a1")
+        self.assertEqual(self.gen(), 0)
+
+
+class A1GitBaseline(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        if not shutil.which("git"):
+            self.skipTest("git not installed")
+
+    def test_A1_workspace_is_a_repo_and_git_never_returns(self):
+        src = self.tmp / "in"
+        src.mkdir()
+        (src / "in.txt").write_text("data")
+        tid = os.urandom(6).hex()
+        o.stage_input(tid, io.BytesIO(_tar_bytes(src)))
+        os.environ["FAKE_PI_SCRIPT"] = (
+            'echo new > new.txt; git log --format=%s > "$HOME/artifacts/gitlog.txt"; '
+            'git status --porcelain > "$HOME/artifacts/status.txt"; '
+            'mkdir sub && git -C sub init -q && echo s > sub/s.txt')
+        opts = self.opts()
+        o.new_task("x", opts, task_id=tid)
+        st = o.run_task(tid, "x", opts)
+        self.assertEqual(st["status"], "done", st)
+        tdir = self.data / "tasks" / tid
+        self.assertEqual((tdir / "artifacts" / "gitlog.txt").read_text(), "workspace snapshot (before task)\n")
+        self.assertEqual((tdir / "artifacts" / "status.txt").read_text(), "?? new.txt\n")
+        self.assertEqual((tdir / "changes.txt").read_text(), "A\tnew.txt\nA\tsub/s.txt\n")
+        self.assertFalse((tdir / "work" / ".git").exists())
+        self.assertFalse((tdir / "work" / "sub" / ".git").exists())
+        # Generation 0 = input/: the unchanged file was never transferred back.
+        self.assertEqual(_ino(tdir / "work" / "in.txt"), _ino(tdir / "input" / "in.txt"))
+        self.err.flush()
+        log = (self.tmp / "orchestrator-stderr.log").read_text()
+        self.assertNotIn("falling back", log)
+        self.assertNotIn("warning:", log)
+
+    def test_A1_existing_git_dir_left_alone(self):
+        name = "task-gitkeep"
+        work = self.make_box(name)
+        (work / ".git").mkdir()
+        (work / ".git" / "marker").write_text("mine")
+        o.sandbox_sh(name, o.GIT_BASELINE)
+        self.assertEqual(sorted(p.name for p in (work / ".git").iterdir()), ["marker"])
+
+    def test_A1_write_changes_has_no_git_rows(self):
+        tdir = self.data / "tasks" / "bbbbbbbbbbbb"
+        for sub in ("input/repo/.git", "work/.git", "work/repo/.git"):
+            (tdir / sub).mkdir(parents=True)
+        (tdir / "input" / "repo" / ".git" / "config").write_text("c")  # --repo clone
+        (tdir / "input" / "repo" / "f.txt").write_text("f")
+        (tdir / "work" / "repo" / "f.txt").write_text("f2")
+        (tdir / "work" / ".git" / "HEAD").write_text("h")
+        (tdir / "work" / "repo" / ".git" / "y").write_text("y")
+        counts, _ = o.write_changes(tdir)
+        self.assertEqual((tdir / "changes.txt").read_text(), "M\trepo/f.txt\n")
+        self.assertEqual(counts, {"A": 0, "M": 1, "D": 0})
+
+
+class S1Stage(Base):
+    def src_tar(self) -> bytes:
+        src = self.tmp / "in"
+        src.mkdir(exist_ok=True)
+        (src / "in.txt").write_text("data")
+        return _tar_bytes(src, [_link("abs", "/etc/passwd")])
+
+    def test_S1_stage_cli_then_adopt(self):
+        tid = os.urandom(6).hex()
+        proc = self.cli("stage", "--task-id", tid, "--input-tar", "-", stdin=subprocess.PIPE)
+        _, err = proc.communicate(self.src_tar(), timeout=60)
+        self.assertEqual(proc.returncode, 0, err.decode()[-2000:])
+        self.assertIn("warning: skipped link 'abs'", err.decode())
+        tdir = self.data / "tasks" / tid
+        self.assertEqual((tdir / "input" / "in.txt").read_text(), "data")
+        self.assertTrue((tdir / ".staged").is_file())
+        self.assertFalse((self.data / "uploads").exists())
+        self.assertFalse((self.data / ".incoming").exists())
+        (tdir / "workspace.path").write_text("/somewhere\n")  # written by ./agent after staging
+        o.new_task("", self.opts(), mode="chat", task_id=tid)
+        self.assertFalse((tdir / ".staged").exists())
+        st = self.status(tid)
+        self.assertEqual(st["mode"], "chat")
+        self.assertEqual(len(st["upload_warnings"]), 1, st)
+        self.assertEqual((tdir / "input" / "in.txt").read_text(), "data")
+        with self.assertRaisesRegex(o.TaskError, "already exists"):
+            o.new_task("", self.opts(), mode="chat", task_id=tid)
+        proc = self.cli("stage", "--task-id", tid, "--input-tar", "-", stdin=subprocess.PIPE)
+        _, err = proc.communicate(self.src_tar(), timeout=60)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("already exists", err.decode())
+
+    def test_S1_unstaged_dir_and_bad_tar_rejected(self):
+        tid = os.urandom(6).hex()
+        (self.data / "tasks" / tid / "input").mkdir(parents=True)  # no .staged marker
+        with self.assertRaisesRegex(o.TaskError, "already exists"):
+            o.new_task("x", self.opts(), task_id=tid)
+        tid2 = os.urandom(6).hex()
+        with self.assertRaises(o.TaskError):
+            o.stage_input(tid2, _tar([_file("../evil.txt", b"x")]))
+        self.assertFalse((self.data / "tasks" / tid2).exists(), "failed stage left a dir")
+
+    def test_S1_run_input_tar_stdin_goes_straight_to_input(self):
+        tid = os.urandom(6).hex()
+        os.environ["FAKE_PI_SCRIPT"] = "cat in.txt > out.txt"
+        proc = self.cli("run", "copy", "--task-id", tid, "--input-tar", "-", stdin=subprocess.PIPE)
+        _, err = proc.communicate(self.src_tar(), timeout=60)
+        self.assertEqual(proc.returncode, 0, err.decode()[-2000:])
+        tdir = self.data / "tasks" / tid
+        self.assertFalse((self.data / "uploads").exists())
+        self.assertFalse((tdir / ".staged").exists())
+        self.assertEqual((tdir / "work" / "out.txt").read_text(), "data")
+        self.assertEqual(len(self.status(tid)["upload_warnings"]), 1)
+
+    def test_S1_sweep_removes_abandoned_stage_only(self):
+        old_t = time.time() - 25 * 3600
+        stale, fresh = os.urandom(6).hex(), os.urandom(6).hex()
+        for t in (stale, fresh):
+            o.stage_input(t, io.BytesIO(self.src_tar()))
+        os.utime(self.data / "tasks" / stale / ".staged", (old_t, old_t))
+        real = o.new_task("x", self.opts())
+        os.utime(self.data / "tasks" / real / "status.json", (old_t, old_t))
+        o.sweep_stale()
+        self.assertFalse((self.data / "tasks" / stale).exists())
+        self.assertTrue((self.data / "tasks" / fresh).exists())
+        self.assertTrue((self.data / "tasks" / real).exists())
+
+
+class L1LiveChat(Base):
+    def chat(self, tid: str, opts: dict, **kw) -> dict:
+        with unittest.mock.patch.object(sys, "stdin", FakeTTY()):
+            return o.chat_task(tid, opts, **kw)
+
+    def test_L1_live_snapshots_changes_done_and_session_mirror(self):
+        o.CHAT_SYNC_SECONDS = 0.2
+        src = self.tmp / "in"
+        src.mkdir()
+        (src / "in.txt").write_text("in")
+        (src / "keep.txt").write_text("keep")
+        tid = os.urandom(6).hex()
+        o.stage_input(tid, io.BytesIO(_tar_bytes(src)))
+        tdir = self.data / "tasks" / tid
+        os.environ["FAKE_TASK_DIR"] = str(tdir)
+        os.environ["FAKE_PI_SCRIPT"] = (
+            'exec >/dev/null 2>&1\n'
+            'echo s > "$HOME/.pi/sessions/s.jsonl"\n'
+            'echo 1 > a.txt; sleep 2\n'
+            'echo 2 > a.txt; echo b > b.txt; sleep 2\n'
+            'rm in.txt\n'
+            'i=0; while [ $i -lt 100 ]; do\n'
+            '  if [ -f "$FAKE_TASK_DIR/session/s.jsonl" ]; then echo seen > seen.txt; break; fi\n'
+            '  sleep 0.1; i=$((i + 1)); done\n')
+        opts = self.opts()
+        o.new_task("", opts, mode="chat", task_id=tid)
+        st = self.chat(tid, opts, live=True)
+        self.assertEqual(st["status"], "done", st)
+        live = tdir / "live"
+        final = int((live / "DONE").read_text())
+        self.assertGreaterEqual(final, 2, sorted(p.name for p in live.iterdir()))
+        self.assertEqual(sorted(p.name for p in live.iterdir()),
+                         sorted(["DONE", "000000"] + [f"{k:06d}" for k in range(1, final + 1)]
+                                + [f"{k:06d}.changes" for k in range(1, final + 1)]))
+        self.assertEqual(o.tree_files(live / "000000").keys(), {"in.txt", "keep.txt"})
+        for k in range(1, final + 1):
+            rows, _, _, _ = o.change_rows(live / f"{k - 1:06d}", live / f"{k:06d}")
+            self.assertTrue(rows)
+            self.assertEqual((live / f"{k:06d}.changes").read_text(), o.format_rows(rows), k)
+        last = live / f"{final:06d}"
+        self.assertEqual({p: f.read_text() for p, f in o.tree_files(last).items()},
+                         {"a.txt": "2\n", "b.txt": "b\n", "keep.txt": "keep", "seen.txt": "seen\n"})
+        self.assertEqual(o.tree_files(last).keys(), o.tree_files(tdir / "work").keys())
+        self.assertEqual(_ino(last / "keep.txt"), _ino(tdir / "input" / "keep.txt"), "snapshot copied data")
+        self.assertTrue((tdir / "session" / "s.jsonl").exists())
+        self.err.flush()
+        log = (self.tmp / "orchestrator-stderr.log").read_text()
+        self.assertNotIn("falling back", log)
+        self.assertRegex(log, r"changed path\(s\), \d+ reused")
+
+    def test_L1_done_written_when_chat_fails_early(self):
+        o.OP_TIMEOUT = 1
+        os.environ["FAKE_HANG"] = "create"
+        opts = self.opts()
+        tid = o.new_task("", opts, mode="chat")
+        st = self.chat(tid, opts, live=True)
+        self.assertEqual(st["status"], "error")
+        self.assertEqual(int((self.data / "tasks" / tid / "live" / "DONE").read_text()), 0)
+
+
+class R1Resume(Base):
+    def finished_chat(self) -> str:
+        opts = o.resolve_options(None, None, "gemini-4-argon", "high")
+        os.environ["FAKE_PI_SCRIPT"] = 'echo v1 > x.txt; echo old > "$HOME/.pi/sessions/old.jsonl"'
+        tid = o.new_task("first", opts, mode="chat")
+        st = o.run_task(tid, "first", opts)  # stands in for the interactive run
+        self.assertEqual(st["status"], "done", st)
+        return tid
+
+    def main(self, *argv: str) -> int | str | None:
+        saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            with unittest.mock.patch.object(sys, "argv", ["orchestrator.py", *argv]), \
+                    unittest.mock.patch.object(sys, "stdin", FakeTTY()):
+                with self.assertRaises(SystemExit) as cm:
+                    o.main()
+        finally:
+            for s, h in saved.items():
+                signal.signal(s, h)
+        return cm.exception.code
+
+    def test_R1_inherit_options(self):
+        prev = {"profile": "review", "policy": "offline", "provider": "vertex",
+                "model": "gemini-4-argon", "thinking": "high"}
+        none = dict.fromkeys(o.RESUME_OPTIONS)
+        self.assertEqual(o.inherit_options(none, prev), prev)
+        self.assertEqual(o.inherit_options({**none, "thinking": "low"}, prev)["thinking"], "low")
+        other = o.inherit_options({**none, "provider": "deepseek"}, prev)
+        self.assertIsNone(other["model"], "gemini model carried to another provider")
+
+    def test_R1_resume_continues_session_with_previous_files_and_options(self):
+        x = self.finished_chat()
+        y = os.urandom(6).hex()
+        os.environ["FAKE_PI_SCRIPT"] = ('exec >/dev/null 2>&1; ls "$HOME/.pi/sessions" > sess.txt; '
+                                        'cat x.txt > seen-x.txt; echo v2 > x.txt')
+        self.assertEqual(self.main("chat", "--resume", x, "--task-id", y), 0)
+        st = self.status(y)
+        self.assertEqual((st["resumed_from"], st["mode"], st["model"], st["thinking"], st["status"]),
+                         (x, "chat", "gemini-4-argon", "high", "done"), st)
+        ydir = self.data / "tasks" / y
+        self.assertEqual((ydir / "work" / "sess.txt").read_text(), "old.jsonl\n")
+        self.assertEqual((ydir / "work" / "seen-x.txt").read_text(), "v1\n")
+        self.assertEqual((ydir / "input" / "x.txt").read_text(), "v1\n")
+        self.assertEqual((ydir / "changes.txt").read_text(), "A\tseen-x.txt\nA\tsess.txt\nM\tx.txt\n")
+        self.assertEqual((self.data / "tasks" / x / "work" / "x.txt").read_text(), "v1\n", "X's work changed")
+        pi = [json.loads(line) for line in (self.fake / "pi-args.jsonl").read_text().splitlines()][-1]
+        self.assertIn("--continue", pi)
+        self.assertEqual(pi[pi.index("--model") + 1], "gemini-4-argon")
+        self.assertIn("--session-dir", pi)
+
+    def test_R1_resume_uses_staged_workspace_and_explicit_options(self):
+        x = self.finished_chat()
+        y = os.urandom(6).hex()
+        src = self.tmp / "ws"
+        src.mkdir()
+        (src / "x.txt").write_text("from workspace\n")
+        o.stage_input(y, io.BytesIO(_tar_bytes(src)))
+        os.environ["FAKE_PI_SCRIPT"] = "exec >/dev/null 2>&1; cat x.txt > seen-x.txt"
+        self.assertEqual(self.main("chat", "--resume", x, "--task-id", y, "--model", "gemini-4-hydrogen"), 0)
+        st = self.status(y)
+        self.assertEqual((st["model"], st["thinking"]), ("gemini-4-hydrogen", "high"))
+        self.assertEqual((self.data / "tasks" / y / "work" / "seen-x.txt").read_text(), "from workspace\n")
+
+    def test_R1_resume_rejects_bad_sources(self):
+        opts = self.opts()
+        review = o.new_task("x", opts, mode="review")
+        o.update_status(self.data / "tasks" / review, status="done")
+        running = o.new_task("x", opts, mode="chat")
+        o.update_status(self.data / "tasks" / running, status="running")
+        nosession = o.new_task("x", opts, mode="chat")
+        o.update_status(self.data / "tasks" / nosession, status="done")
+        for tid, msg in (("0123456789ab", "unknown task"), (review, "only chat/run"),
+                         (running, "still running"), (nosession, "no saved session"), ("zz", "12 lowercase")):
+            with self.subTest(tid=tid):
+                with self.assertRaisesRegex(o.TaskError, msg):
+                    o.resume_source(tid)
+        y = os.urandom(6).hex()
+        code = self.main("chat", "--resume", nosession, "--task-id", y)
+        self.assertIn("no saved session", str(code))
+        self.assertFalse((self.data / "tasks" / y).exists())
 
 
 def tearDownModule() -> None:
