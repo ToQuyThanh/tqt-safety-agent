@@ -11,9 +11,10 @@ harness/
 │   ├── extensions/guard.ts   # chặn lệnh nguy hiểm, chặn ghi ngoài workspace, che secret
 │   ├── extensions/truncation.ts  # giải thích câu trả lời bị cắt (stopReason length) trong TUI
 │   ├── extensions/subagent/  # tool `subagent` (single/parallel/chain), xem docs/subagents.md
-│   ├── agents/               # scout (DeepSeek), planner, reviewer, worker
+│   ├── agents/               # scout (DeepSeek), planner, reviewer, worker, verifier
 │   ├── skills/
 │   │   ├── run-tests/        # phát hiện và chạy test/lint
+│   │   ├── verify/           # tự kiểm tra trước khi báo xong (test gọn / screenshot UI)
 │   │   └── task-report/      # format báo cáo cuối task
 │   └── prompts/              # /fix-tests, /implement, /scout-and-plan, /implement-and-review
 ├── default/                  # profile mặc định
@@ -31,6 +32,22 @@ Trước khi đẩy vào sandbox, orchestrator gộp `_shared/` với profile th
 
 **Overlay:** `_shared/` được đẩy vào trước, sau đó đến `<profile>/`. File trùng tên thì file của profile **thay thế** file trong `_shared/`; các file còn lại được gộp chung.
 Ví dụ: muốn một profile có `settings.json` riêng thì phải sao chép đủ nội dung của `_shared/settings.json` sang rồi sửa.
+
+## Kết quả đã verify (issue #15)
+
+Profile mặc định yêu cầu agent tóm tắt ngắn gọn (làm gì, kết quả, còn vấn đề gì; không dump log) và
+tự kiểm tra trước khi báo xong bằng skill `verify`:
+
+- Task code: vài case trọng tâm (bình thường, biên, lỗi), không viết suite dài.
+- Task UI/thiết kế: chụp screenshot rồi đối chiếu từng yêu cầu.
+- Kiểm tra chạy nền bằng agent `verifier` qua tool `subagent` (chế độ parallel); agent chính chỉ nhận kết luận
+  PASS/FAIL. Skill giới hạn 3 task mỗi lần gọi; extension tự chạy 2 cùng lúc, tối đa 8 task (giảm 429).
+- Phần `Verification` của báo cáo cuối ghi rõ đã verify bằng gì và pass/fail.
+
+**Screenshot:** image sandbox hiện **chưa có** headless browser (`sandbox-image/Dockerfile` chỉ có node, python, git...).
+Policy `offline` không cho tải về lúc chạy nên skill không tự cài. Khi không có, skill kiểm tra cấu trúc HTML/CSS và
+ghi `Not verified: no screenshot tool in sandbox`. `TODO(verify)`: thêm chromium vào image lúc build (không cần egress
+lúc chạy) sau khi chọn và pin được phiên bản.
 
 ## Pi đọc gì và ở đâu
 
