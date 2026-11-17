@@ -9,6 +9,7 @@ harness/
 │   ├── models.json           # gemini-4-* cho provider google-vertex (mặc định) và google (AI Studio)
 │   ├── AGENTS.md             # context chung: môi trường sandbox, luật an toàn
 │   ├── extensions/guard.ts   # chặn lệnh nguy hiểm, chặn ghi ngoài workspace, che secret
+│   ├── extensions/truncation.ts  # giải thích câu trả lời bị cắt (stopReason length) trong TUI
 │   ├── extensions/subagent/  # tool `subagent` (single/parallel/chain), xem docs/subagents.md
 │   ├── agents/               # scout (DeepSeek), planner, reviewer, worker
 │   ├── skills/
@@ -138,15 +139,29 @@ Context window của mọi model đang dùng là ~1M token (`pi --list-models` v
 
 | Model | Context | Max output | Nguồn |
 |---|---|---|---|
-| `gemini-4-hydrogen`, `gemini-4-carbon` | 1.0M | 16.4K | `"contextWindow": 1048576` trong `models.json` (cả `google-vertex` và `google`) |
+| `gemini-4-hydrogen`, `gemini-4-carbon` | 1.0M | 65.5K | `"contextWindow": 1048576`, `"maxTokens": 65536` trong `models.json` (cả `google-vertex` và `google`) |
 | `gemini-4-argon` | 1.0M | 65.5K (Vertex) / 32.8K (AI Studio) | catalog có sẵn của pi 1.5.2 |
 | `deepseek-flash`, `deepseek-v4-pro` | 1M | 384K | catalog có sẵn của pi 1.5.2 |
 
 Hydrogen/Carbon là model khai báo thêm trong `models.json`, nên khi thiếu `contextWindow` pi lấy mặc định `128000`
 (`docs/models-configuration.md`). Con số 1M lấy theo người vận hành và khớp với Argon trong catalog; metadata
 API của Vertex không dùng được với API key (`401 API keys are not supported by this API`).
-TODO(verify): `maxTokens` của Hydrogen/Carbon vẫn là mặc định `16384`, vì chưa có giới hạn output đã kiểm chứng.
-Câu trả lời dài có thể bị cắt với `stopReason: "length"`; extension subagent coi trường hợp này là `failed`.
+
+**Giới hạn output (`maxTokens`).** Trước đây Hydrogen/Carbon dùng mặc định `16384` của pi. Thinking của Gemini 4
+tính chung vào budget output, nên prompt dài có thể hết budget ngay trong phần thinking: chat chỉ hiện
+`Response was truncated before completion.` và lượt "continue" lại thinking từ đầu (issue #10). Vertex nhận
+`maxOutputTokens` tới `1048576` và từ chối `1048577` (đã thử ngày 2026-11-17 với Hydrogen; Carbon báo cùng mức
+tối đa). Repo đặt `65536`, bằng giá trị của Argon trong catalog pi: đủ chỗ cho thinking cộng câu trả lời mà vẫn
+chặn được một lượt chạy lan man. pi tự kẹp `maxTokens` theo phần context còn trống (`clampMaxTokensToContext`),
+nên giá trị này không làm hỏng request khi input lớn.
+
+**Thinking không giới hạn được bằng token.** pi điều khiển Gemini 4 bằng `thinkingLevel` (`LOW`/`MEDIUM`/`HIGH`),
+không bằng budget, nên `thinkingBudgets` trong `settings.json` không có tác dụng với các model này. Muốn thinking
+ngắn hơn thì hạ level: `--thinking low` / `minimal`, hoặc `/thinking` trong chat.
+
+**Khi vẫn bị cắt.** Extension `extensions/truncation.ts` hiện cảnh báo trong TUI kèm số token output đã dùng và
+gợi ý (hạ thinking, chia nhỏ yêu cầu, đổi model). Task `run` báo `status: failed` với lỗi
+`output truncated (stopReason length): ...` và gợi ý tương tự; extension subagent coi trường hợp này là `failed`.
 
 Compaction chạy khi context gần `contextWindow - compaction.reserveTokens`. Với 1M thì phiên dài giữ được nhiều
 lịch sử hơn, nhưng mỗi request cũng gửi nhiều token input hơn trước khi compaction kích hoạt.

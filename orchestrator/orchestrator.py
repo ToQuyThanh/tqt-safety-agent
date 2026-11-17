@@ -1323,6 +1323,12 @@ def new_review(parent_id: str, opts: dict, review_id: str | None = None) -> tupl
     return review_id, material, prompt
 
 
+# stopReason "length": Gemini 4 thinking shares the output budget (maxTokens in
+# harness/_shared/models.json), so a long reasoning turn can stop before the answer.
+TRUNCATED_ERROR = ("output truncated (stopReason length): the model hit its output limit; "
+                   "retry with a lower --thinking level or split the request")
+
+
 def parse_events(events_file: Path) -> tuple[str, str | None, dict]:
     """(last assistant text, LLM error of the final state, summed token usage) from pi
     JSON events. Only the last assistant message decides the error: pi retries a
@@ -1353,7 +1359,7 @@ def parse_events(events_file: Path) -> tuple[str, str | None, dict]:
             if reason == "error":
                 error = (msg.get("errorMessage") or "LLM error")[:2000]
             elif reason == "length":
-                error = "output truncated (stopReason length)"
+                error = TRUNCATED_ERROR
             else:
                 error = None  # a later successful reply supersedes earlier failures
             parts = [c.get("text", "") for c in msg.get("content", []) if c.get("type") == "text"]
