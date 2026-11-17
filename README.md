@@ -131,8 +131,11 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
 ./agent chat --workspace ~/code/myapp --policy python   # TUI của pi trong sandbox
 ./agent chat --resume <task-id>                         # tiếp tục chat cũ (cùng workspace + session)
 ./agent status <task-id>     # hoặc: ./agent logs <task-id>
+./agent status <task-id> --follow  # tiến độ live: bước hiện tại, tool, turn, token, retry (429)
 ./agent sync <task-id> <dir> # áp lại thay đổi của một task vào thư mục
 ```
+
+`./agent run` in tiến độ ra stderr trong lúc chạy (`[00:09] running  turn 1: running bash | ...`, `retrying` khi pi tự retry lỗi 429). Chi tiết các field `state` / `progress` trong `status.json`: [docs/files.md](docs/files.md#theo-dõi-tiến-độ).
 
 Với `--workspace`, thay đổi của agent được **ghi ngược về thư mục của bạn** khi task kết thúc. File bạn tự sửa trong lúc đó không bị ghi đè; xem [docs/files.md](docs/files.md#đồng-bộ-ngược-về---workspace). Dùng `--no-sync` nếu chỉ muốn xem kết quả trong `results/`.
 
@@ -149,7 +152,7 @@ HTTP API (`127.0.0.1:3000`; từ máy khác dùng `ssh -L 3000:127.0.0.1:3000 us
 | `GET` | `/config` | Danh sách profile, policy, model |
 | `POST` | `/uploads` | Body là tar/tar.gz, hoặc raw file kèm `?filename=`. Trả về `upload_id` |
 | `POST` | `/tasks` | `{"prompt", "profile"?, "policy"?, "provider"?, "model"?, "thinking"?, "upload_id"?, "repo"?}` |
-| `GET` | `/tasks/<id>` | `status.json` |
+| `GET` | `/tasks/<id>` | `status.json` (gồm `state` và `progress` khi đang chạy) |
 | `GET` | `/tasks/<id>/events` | Event JSONL của pi |
 | `GET` | `/tasks/<id>/output.tar.gz` | Workspace sau khi task chạy xong (`work/`) |
 | `GET` | `/tasks/<id>/changes` | Danh sách thay đổi A/M/D |

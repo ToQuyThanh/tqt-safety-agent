@@ -1329,16 +1329,25 @@ def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None,
     task_dir = DATA_DIR / "tasks" / task_id
     name = f"task-{task_id}"
     status = update_status(task_dir, status="queued", owner=owner_marker())
+    set_progress(task_dir, "queued")
     result: dict = {}
     try:
-        with sandbox_slot():
-            update_status(task_dir, status="running", started=time.time())
+        with sandbox_slot(on_wait=lambda: set_progress(
+                task_dir, f"queued: waiting for a free sandbox slot (MAX_PARALLEL_SANDBOXES={MAX_PARALLEL})")):
+            started = time.time()
+            update_status(task_dir, status="running", started=started)
             with sandbox_session(name, task_dir):
+                set_progress(task_dir, "preparing sandbox")
                 prepare_sandbox(name, task_dir, opts, repo, review_src)
                 pi = pi_args(opts) + ["--mode", "json", "--session-dir", SANDBOX_SESSION_DIR]
                 t0 = time.monotonic()
-                with open(task_dir / "events.jsonl", "w") as events, \
+                events_file = task_dir / "events.jsonl"
+                with open(events_file, "w") as events, \
                         open(task_dir / "stderr.log", "a") as err:  # keeps prepare_sandbox warnings
+                    stop = threading.Event()
+                    watcher = threading.Thread(target=watch_progress, daemon=True,
+                                               args=(task_dir, events_file, stop, started))
+                    watcher.start()
                     try:
                         rc = sh("openshell", "sandbox", "exec", "-n", name, "--workdir", SANDBOX_WORK,
                                 "--timeout", str(TIMEOUT), *PI_ENV, "--", *pi, prompt,
@@ -1346,9 +1355,14 @@ def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None,
                                 stdout=events, stderr=err, timeout=TIMEOUT + PI_TIMEOUT_GRACE).returncode
                     except subprocess.TimeoutExpired:
                         rc = None
+                    finally:
+                        stop.set()
+                        watcher.join()
                 timed_out = rc is None or (rc != 0 and time.monotonic() - t0 >= TIMEOUT)
+                set_progress(task_dir, "saving workspace and session", state="running")
                 synced = pull_results(name, task_dir)  # also after a timeout: keep partial work
         # Sandbox deleted and slot released: the rest is local work.
+        set_progress(task_dir, "computing changes")
         summary, llm_error, usage = parse_events(task_dir / "events.jsonl")
         changes, skipped = write_changes(task_dir)
         ok = rc == 0 and not llm_error and synced
@@ -1363,9 +1377,9 @@ def run_task(task_id: str, prompt: str, opts: dict, repo: str | None = None,
         result.update(status="error", error=str(exc))
     except BaseException as exc:  # SIGTERM/SIGHUP (SystemExit), Ctrl-C: record, then exit
         result.update(status="error", error=f"interrupted ({type(exc).__name__})")
-        update_status(task_dir, **result, finished=time.time())
+        finish_status(task_dir, result)
         raise
-    return update_status(task_dir, **result, finished=time.time())
+    return finish_status(task_dir, result)
 
 
 def chat_task(task_id: str, opts: dict, repo: str | None = None, prompt: str = "",
@@ -1596,8 +1610,251 @@ def parse_events(events_file: Path) -> tuple[str, str | None, dict]:
     return text, error, usage
 
 
+# ----------------------------------------------------------------- live progress
+#
+# While `pi --mode json` runs, its event stream (events.jsonl) is tailed and folded
+# into status.json: `state` (queued / running / retrying / done / failed / error) and
+# `progress` (current step, running tools, turn count, elapsed time, tokens).
+# `status` keeps its old vocabulary (queued / running / done / failed / error): a
+# retry is `status: running` + `state: retrying`, so existing pollers keep working.
+# Event names are pi 1.5.2's (docs/json.md of the package and its agent session):
+# `agent_end` only closes one low-level run (a retry can follow); `agent_settled`
+# is the final "nothing left to do" signal.
+
+PROGRESS_POLL = float(os.environ.get("PROGRESS_POLL_SECONDS", "1"))  # tail interval
+PROGRESS_HEARTBEAT = 5.0  # rewrite status.json at least this often (fresh elapsed_s)
+# Only these events change progress; others (message_update, tool_execution_update:
+# by far the most and the largest lines) are skipped without json.loads.
+PROGRESS_EVENTS = frozenset((
+    "agent_start", "agent_end", "agent_settled", "turn_start", "turn_end", "message_start",
+    "message_end", "tool_execution_start", "tool_execution_end", "auto_retry_start",
+    "auto_retry_end", "compaction_start", "compaction_end"))
+_EVENT_TYPE_RE = re.compile(rb'"type"\s*:\s*"([a-z_]+)"')
+_UNSAFE_CHARS_RE = re.compile(r'["\\\x00-\x1f\x7f]+')
+
+
+def _plain(text, limit: int = 160) -> str:
+    """One line without quotes / backslashes / control chars: the CLI wrappers read
+    progress.line from status.json with grep/sed, not a JSON parser."""
+    return _UNSAFE_CHARS_RE.sub(" ", str(text)).strip()[:limit]
+
+
+def _tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+class ProgressTracker:
+    """Folds pi JSON events into a progress dict. Pure (no I/O): feed(event) returns
+    True when the progress changed; snapshot() renders it."""
+
+    def __init__(self) -> None:
+        self.step = "starting pi"
+        self.phase = "starting"  # starting | model | tool | retrying | compacting | settled
+        self.turns = 0
+        self.tool_calls = 0
+        self.tool_errors = 0
+        self.tools: dict[str, str] = {}  # toolCallId -> toolName, still running
+        self.retries = 0
+        self.retry: dict | None = None
+        self.tokens = {"input": 0, "output": 0, "cost": 0.0}
+        self.last_error: str | None = None
+        self.settled = False
+        self.aborted = False
+
+    @property
+    def state(self) -> str:
+        return "retrying" if self.phase == "retrying" else "running"
+
+    def _turn(self, what: str) -> str:
+        return f"turn {self.turns}: {what}" if self.turns else what
+
+    def _after_tools(self) -> None:
+        if self.tools:
+            self.phase, self.step = "tool", self._turn("running " + ", ".join(sorted(set(self.tools.values()))))
+        else:
+            self.phase, self.step = "model", self._turn("waiting for model")
+
+    def feed(self, ev) -> bool:
+        if not isinstance(ev, dict):
+            return False
+        before = self.snapshot(0.0)
+        t = ev.get("type")
+        retrying = self.phase == "retrying" and self.retry is not None
+        if t in ("agent_start", "turn_start") and retrying:
+            # pi re-runs the failed turn after auto_retry_start: same turn, still retrying.
+            self.step = f"retry {self.retry['attempt']}/{self.retry['max_attempts']}: waiting for model"
+        elif t == "agent_start":
+            self.settled = False
+            self.phase, self.step = "model", self._turn("waiting for model")
+        elif t == "turn_start":
+            self.turns += 1
+            self.tools.clear()
+            self.phase, self.step = "model", self._turn("waiting for model")
+        elif t == "message_start":
+            if (ev.get("message") or {}).get("role") == "assistant":
+                if retrying:  # the retried call is under way
+                    self.step = f"retry {self.retry['attempt']}/{self.retry['max_attempts']}: model responding"
+                else:
+                    self.phase, self.step = "model", self._turn("model responding")
+        elif t == "message_end":
+            msg = ev.get("message") or {}
+            if msg.get("role") == "assistant":
+                u = msg.get("usage") or {}
+                self.tokens["input"] += u.get("input", 0) or 0
+                self.tokens["output"] += u.get("output", 0) or 0
+                self.tokens["cost"] += (u.get("cost") or {}).get("total", 0.0) or 0.0
+                if msg.get("stopReason") == "error":
+                    self.last_error = _plain(msg.get("errorMessage") or "LLM error", 300)
+                elif msg.get("stopReason") != "aborted":
+                    self.last_error = None
+        elif t == "tool_execution_start":
+            self.tool_calls += 1
+            self.tools[str(ev.get("toolCallId"))] = _plain(ev.get("toolName") or "tool", 40)
+            self._after_tools()
+        elif t == "tool_execution_end":
+            self.tools.pop(str(ev.get("toolCallId")), None)
+            if ev.get("isError"):
+                self.tool_errors += 1
+            self._after_tools()
+        elif t == "turn_end":
+            self.tools.clear()
+            if self.phase != "retrying":
+                self.phase, self.step = "model", self._turn("turn finished")
+        elif t == "auto_retry_start":
+            self.retries += 1
+            self.retry = {"attempt": ev.get("attempt"), "max_attempts": ev.get("maxAttempts"),
+                          "delay_ms": ev.get("delayMs"), "error": _plain(ev.get("errorMessage") or "", 300)}
+            delay = ev.get("delayMs")
+            wait = f" in {delay / 1000:.0f}s" if isinstance(delay, (int, float)) else ""
+            self.phase = "retrying"
+            self.step = (f"retrying ({ev.get('attempt')}/{ev.get('maxAttempts')}){wait}: "
+                         f"{_plain(ev.get('errorMessage') or 'LLM error', 100)}")
+        elif t == "auto_retry_end":
+            self.retry = None
+            if ev.get("success"):
+                self._after_tools()
+            else:
+                self.last_error = _plain(ev.get("finalError") or self.last_error or "retry failed", 300)
+                self.phase, self.step = "model", f"retries exhausted: {_plain(self.last_error, 100)}"
+        elif t == "compaction_start":
+            self.phase, self.step = "compacting", f"compacting context ({_plain(ev.get('reason') or '?', 20)})"
+        elif t == "compaction_end":
+            self._after_tools()
+        elif t == "agent_end":
+            # Not final: pi may still retry, recover from an overflow or run queued work.
+            if not ev.get("willRetry") and self.phase != "retrying":
+                self.phase, self.step = "model", "finishing"
+        elif t == "agent_settled":
+            self.settled, self.aborted = True, bool(ev.get("aborted"))
+            self.tools.clear()
+            self.retry = None
+            self.phase, self.step = "settled", "aborted" if self.aborted else "agent finished"
+        else:
+            return False
+        return self.snapshot(0.0) != before
+
+    def snapshot(self, elapsed: float) -> dict:
+        tok = self.tokens["input"] + self.tokens["output"]
+        prog = {"step": self.step, "phase": self.phase, "tools_running": sorted(set(self.tools.values())),
+                "turns": self.turns, "tool_calls": self.tool_calls, "tool_errors": self.tool_errors,
+                "retries": self.retries, "retry": self.retry,
+                "tokens": {**self.tokens, "cost": round(self.tokens["cost"], 6), "total": tok},
+                "last_error": self.last_error, "settled": self.settled, "aborted": self.aborted,
+                "elapsed_s": round(elapsed, 1)}
+        prog["line"] = progress_line(prog)
+        return prog
+
+
+def progress_line(prog: dict) -> str:
+    """One-line summary (progress.line) shown by the CLI wrappers."""
+    tok = prog.get("tokens") or {}
+    line = (f"{prog.get('step', '')} | turns {prog.get('turns', 0)}, tool calls {prog.get('tool_calls', 0)}, "
+            f"tokens {_tokens(tok.get('input', 0))} in / {_tokens(tok.get('output', 0))} out")
+    if prog.get("retries"):
+        line += f", retries {prog['retries']}"
+    return _plain(line, 300)
+
+
+def feed_event_line(tracker: ProgressTracker, line: bytes) -> bool:
+    """Parse one events.jsonl line only if its type matters for progress."""
+    m = _EVENT_TYPE_RE.search(line, 0, 200)  # pi writes "type" first
+    if not m or m.group(1).decode() not in PROGRESS_EVENTS:
+        return False
+    try:
+        return tracker.feed(json.loads(line))
+    except ValueError:
+        return False
+
+
+class EventTail:
+    """Reads the complete lines appended to a file since the last call."""
+
+    def __init__(self, path: Path) -> None:
+        self.path, self.pos, self.rest = path, 0, b""
+
+    def lines(self, final: bool = False) -> list[bytes]:
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.pos)
+                data = f.read()
+                self.pos = f.tell()
+        except OSError:
+            return []
+        parts = (self.rest + data).split(b"\n")
+        self.rest = b"" if final else parts.pop()
+        return [p for p in parts if p.strip()]
+
+
+def set_progress(task_dir: Path, step: str, **fields) -> dict:
+    """Progress outside pi (sandbox setup, result pull): keeps earlier counters."""
+    with status_lock(task_dir):
+        st = read_status(task_dir)
+        prog = st.get("progress") if isinstance(st.get("progress"), dict) else {}
+        started = st.get("started") or st.get("created") or time.time()
+        prog = {**prog, "step": step, "phase": "orchestrator", "tools_running": [], "retry": None,
+                "elapsed_s": round(time.time() - started, 1)}
+        prog["line"] = progress_line(prog) if "turns" in prog else _plain(step, 300)  # counters once pi ran
+        st.update(progress=prog, **fields)
+        write_status(task_dir, st)
+        return st
+
+
+def finish_status(task_dir: Path, result: dict) -> dict:
+    """Final status.json of a run: result fields + a last progress step."""
+    step = result.get("status") or "error"
+    if result.get("error"):
+        step += f": {_plain(result['error'], 120)}"
+    return set_progress(task_dir, step, **result, finished=time.time())
+
+
+def watch_progress(task_dir: Path, events_file: Path, stop: threading.Event,
+                   started: float) -> ProgressTracker:
+    """Thread body: tail events_file into status.json until stop is set (then one
+    last read). status.json is written when progress changed, else every
+    PROGRESS_HEARTBEAT s (elapsed time)."""
+    tracker, tail, last_write = ProgressTracker(), EventTail(events_file), 0.0
+    while True:
+        done = stop.wait(PROGRESS_POLL)
+        changed = False
+        for line in tail.lines(final=done):
+            changed |= feed_event_line(tracker, line)
+        now = time.monotonic()
+        if changed or done or now - last_write >= PROGRESS_HEARTBEAT:
+            try:
+                update_status(task_dir, state=tracker.state,
+                              progress=tracker.snapshot(time.time() - started))
+            except (OSError, ValueError) as exc:  # never kill the task over progress
+                print(f"warning: progress {task_dir.name}: {exc}", file=sys.stderr)
+            last_write = now
+        if done:
+            return tracker
+
+
 def write_status(task_dir: Path, status: dict) -> None:
-    """Atomic replace. Read-modify-write callers hold status_lock (update_status)."""
+    """Atomic replace. Read-modify-write callers hold status_lock (update_status).
+    `state` follows `status` except while running, where it may be `retrying`."""
+    if status.get("status") != "running" or status.get("state") not in ("running", "retrying"):
+        status["state"] = status.get("status")
     tmp = task_dir / f"status.json.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.write_text(json.dumps(status, indent=2, ensure_ascii=False))
     tmp.replace(task_dir / "status.json")

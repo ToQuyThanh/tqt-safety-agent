@@ -692,6 +692,148 @@ class HParseEvents(Base):
         self.assertEqual(len(calls), 2)  # only lines mentioning "message_end" are parsed
 
 
+def _pe(type_: str, **fields) -> dict:
+    """One pi 1.5.2 JSON-mode event (docs/json.md of the package)."""
+    return {"type": type_, **fields}
+
+
+class GProgress(Base):
+    """Issue #14: pi event stream -> live progress / state in status.json."""
+
+    def feed(self, *events: dict) -> o.ProgressTracker:
+        t = o.ProgressTracker()
+        for ev in events:
+            t.feed(ev)
+        return t
+
+    def test_G1_turns_tools_tokens(self):
+        t = self.feed(_pe("session", version=3), _pe("agent_start"), _pe("turn_start"),
+                      _pe("message_start", message={"role": "assistant", "content": []}))
+        self.assertEqual((t.state, t.step, t.turns), ("running", "turn 1: model responding", 1))
+        t.feed(_pe("message_end", message={"role": "assistant", "stopReason": "toolUse", "content": [],
+                                           "usage": {"input": 1500, "output": 20, "cost": {"total": 0.01}}}))
+        t.feed(_pe("tool_execution_start", toolCallId="c1", toolName="bash", args={"command": "ls"}))
+        t.feed(_pe("tool_execution_start", toolCallId="c2", toolName="read", args={}))
+        p = t.snapshot(12.34)
+        self.assertEqual((p["step"], p["phase"], p["tools_running"]), ("turn 1: running bash, read", "tool",
+                                                                       ["bash", "read"]))
+        self.assertEqual(p["tokens"], {"input": 1500, "output": 20, "cost": 0.01, "total": 1520})
+        self.assertEqual((p["tool_calls"], p["elapsed_s"]), (2, 12.3))
+        t.feed(_pe("tool_execution_end", toolCallId="c1", toolName="bash", isError=True))
+        self.assertEqual(t.step, "turn 1: running read")
+        t.feed(_pe("tool_execution_end", toolCallId="c2", toolName="read", isError=False))
+        self.assertEqual((t.step, t.tool_errors), ("turn 1: waiting for model", 1))
+        t.feed(_pe("turn_end", message={}, toolResults=[]))
+        t.feed(_pe("turn_start"))
+        self.assertEqual((t.turns, t.step), (2, "turn 2: waiting for model"))
+        self.assertIn("turns 2, tool calls 2, tokens 1.5k in / 20 out", t.snapshot(0)["line"])
+
+    def test_G2_retry_429_is_retrying_then_running(self):
+        t = self.feed(_pe("agent_start"), _pe("turn_start"),
+                      _pe("message_end", message={"role": "assistant", "stopReason": "error",
+                                                  "errorMessage": '429 "RESOURCE_EXHAUSTED"'}),
+                      _pe("turn_end"), _pe("agent_end", messages=[], willRetry=True),
+                      _pe("auto_retry_start", attempt=1, maxAttempts=3, delayMs=2000,
+                          errorMessage='429 "RESOURCE_EXHAUSTED"'))
+        p = t.snapshot(0)
+        self.assertEqual((t.state, p["retries"]), ("retrying", 1))
+        self.assertEqual(p["retry"], {"attempt": 1, "max_attempts": 3, "delay_ms": 2000,
+                                      "error": "429  RESOURCE_EXHAUSTED"})
+        self.assertTrue(p["step"].startswith("retrying (1/3) in 2s: 429"), p["step"])
+        self.assertNotIn('"', p["line"])  # the CLI wrappers read it with grep/sed
+        # pi re-runs the same turn: still retrying, turn count unchanged
+        t.feed(_pe("agent_start"))
+        t.feed(_pe("turn_start"))
+        self.assertEqual((t.state, t.turns, t.step), ("retrying", 1, "retry 1/3: waiting for model"))
+        t.feed(_pe("message_end", message={"role": "assistant", "stopReason": "stop", "content": []}))
+        t.feed(_pe("auto_retry_end", success=True, attempt=1))
+        self.assertEqual((t.state, t.snapshot(0)["retry"], t.last_error), ("running", None, None))
+
+    def test_G3_agent_end_is_not_final_agent_settled_is(self):
+        t = self.feed(_pe("agent_start"), _pe("turn_start"), _pe("turn_end"),
+                      _pe("agent_end", messages=[], willRetry=False))
+        self.assertFalse(t.settled)
+        self.assertEqual(t.step, "finishing")
+        t.feed(_pe("agent_settled", aborted=False))
+        self.assertTrue(t.settled)
+        self.assertEqual((t.phase, t.step), ("settled", "agent finished"))
+        t = self.feed(_pe("agent_settled", aborted=True))
+        self.assertEqual((t.step, t.snapshot(0)["aborted"]), ("aborted", True))
+
+    def test_G4_retries_exhausted_and_compaction(self):
+        t = self.feed(_pe("auto_retry_start", attempt=3, maxAttempts=3, delayMs=8000, errorMessage="429"),
+                      _pe("auto_retry_end", success=False, attempt=3, finalError="429 quota"))
+        self.assertEqual((t.state, t.step, t.last_error), ("running", "retries exhausted: 429 quota", "429 quota"))
+        t.feed(_pe("compaction_start", reason="overflow"))
+        self.assertEqual(t.step, "compacting context (overflow)")
+
+    def test_G5_line_filter_skips_irrelevant_events(self):
+        t = o.ProgressTracker()
+        big = json.dumps({"type": "tool_execution_update", "toolCallId": "c", "partialResult": "x" * 10_000})
+        self.assertFalse(o.feed_event_line(t, big.encode()))
+        self.assertFalse(o.feed_event_line(t, b'{"type":"turn_start", broken'))
+        self.assertFalse(o.feed_event_line(t, b"not json"))
+        self.assertTrue(o.feed_event_line(t, b'{"type":"turn_start"}'))
+        self.assertEqual(t.turns, 1)
+
+    def test_G6_tail_reads_only_complete_lines(self):
+        f = self.tmp / "ev.jsonl"
+        f.write_bytes(b'{"type":"a"}\n{"type":')
+        tail = o.EventTail(f)
+        self.assertEqual(tail.lines(), [b'{"type":"a"}'])
+        with open(f, "ab") as fh:
+            fh.write(b'"b"}\n')
+        self.assertEqual(tail.lines(), [b'{"type":"b"}'])
+        self.assertEqual(tail.lines(final=True), [])
+
+    def test_G7_run_task_shows_progress_while_running(self):
+        saved = o.PROGRESS_POLL
+        o.PROGRESS_POLL = 0.05
+        self.addCleanup(setattr, o, "PROGRESS_POLL", saved)
+        flag = self.tmp / "go"
+        evs = [_pe("agent_start"), _pe("turn_start"),
+               _pe("tool_execution_start", toolCallId="c1", toolName="bash", args={})]
+        retry = [_pe("tool_execution_end", toolCallId="c1", toolName="bash", isError=False),
+                 _pe("auto_retry_start", attempt=1, maxAttempts=3, delayMs=1000, errorMessage="429 quota")]
+        done = [_pe("auto_retry_end", success=True, attempt=1), _pe("agent_end", messages=[], willRetry=False),
+                _pe("agent_settled", aborted=False)]
+        emit = lambda evs: "".join(f"printf '%s\\n' '{json.dumps(e)}'\n" for e in evs)
+        wait = lambda n: f"while [ ! -e {flag}{n} ]; do sleep 0.05; done\n"
+        os.environ["FAKE_PI_SCRIPT"] = emit(evs) + wait(1) + emit(retry) + wait(2) + emit(done)
+        opts = self.opts()
+        tid = o.new_task("x", opts)
+        self.assertEqual(self.status(tid)["state"], "queued")
+        th = threading.Thread(target=o.run_task, args=(tid, "x", opts))
+        th.start()
+
+        def until(pred, what):
+            end = time.monotonic() + 20
+            while time.monotonic() < end:
+                try:
+                    st = self.status(tid)
+                except (OSError, ValueError):
+                    st = {}
+                if pred(st):
+                    return st
+                time.sleep(0.05)
+            self.fail(f"timed out waiting for {what}: {st}")
+
+        st = until(lambda s: (s.get("progress") or {}).get("step") == "turn 1: running bash", "tool step")
+        self.assertEqual((st["status"], st["state"]), ("running", "running"))
+        self.assertEqual(st["progress"]["tools_running"], ["bash"])
+        Path(f"{flag}1").touch()
+        st = until(lambda s: s.get("state") == "retrying", "retrying")
+        self.assertEqual(st["status"], "running")  # old vocabulary for existing pollers
+        self.assertEqual(st["progress"]["retry"]["error"], "429 quota")
+        Path(f"{flag}2").touch()
+        th.join(30)
+        st = self.status(tid)
+        self.assertEqual((st["status"], st["state"]), ("done", "done"), st)
+        self.assertEqual((st["progress"]["step"], st["progress"]["turns"], st["progress"]["tool_calls"]),
+                         ("done", 1, 1))
+        self.assertTrue(st["progress"]["settled"])
+
+
 def _tar(members: list[tuple[tarfile.TarInfo, bytes | None]]) -> io.BytesIO:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as t:

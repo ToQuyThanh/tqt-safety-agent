@@ -27,6 +27,8 @@
 #   .\agent.bat sync <task-id> <dir>         apply a task's changes to <dir> (3-way, safe);
 #                                            AGENT_RESULTS_DIR overrides the results dir
 #   .\agent.bat status <task-id>             print status.json
+#   .\agent.bat status <task-id> --follow    live progress until the task ends (also printed
+#                                            on stderr by `run`; AGENT_PROGRESS=0 turns it off)
 #   .\agent.bat config                       list profiles, policies, providers, models
 #   .\agent.bat logs <task-id>               pi event stream (JSONL)
 #   .\agent.bat shell                        shell in the orchestrator container
@@ -508,12 +510,72 @@ function Invoke-NativeQuiet([scriptblock]$Block) {
     & $Block 2>$null
 }
 
+# Live progress (issue #14). The orchestrator folds pi's event stream into status.json:
+# "state" (queued | running | retrying | done | failed | error) and progress.line /
+# progress.elapsed_s. Invoke-ProgressLoop prints a line whenever state or step changes
+# (and every AGENT_PROGRESS_HEARTBEAT s, default 30). -Follow (`status --follow`): print the
+# final line and "status: <state>", then return. Without it (inside `run`, as the hidden
+# internal command _progress): stop at a final state, printing nothing for it (run prints
+# the final JSON), or when the wrapper (ParentPid) is gone.
+function Invoke-ProgressLoop([string]$Id, [int]$ParentPid, [switch]$Follow) {
+    $f = Join-Path (Get-TaskDir $Id) 'status.json'
+    $iv = 1; if ($env:AGENT_PROGRESS_INTERVAL) { $iv = [double]$env:AGENT_PROGRESS_INTERVAL }
+    $beat = 30; if ($env:AGENT_PROGRESS_HEARTBEAT) { $beat = [double]$env:AGENT_PROGRESS_HEARTBEAT }
+    $prev = $null; $last = [DateTime]::UtcNow
+    while ($true) {
+        $st = $null
+        if (Test-Path -LiteralPath $f -PathType Leaf) {
+            # Atomically replaced by the orchestrator; a read can still race on Windows.
+            try { $st = [IO.File]::ReadAllText($f, (New-Object Text.UTF8Encoding $false)) | ConvertFrom-Json } catch { $st = $null }
+        }
+        if ($st) {
+            $state = if ($st.state) { [string]$st.state } else { [string]$st.status }  # tasks from before issue #14
+            $line = ''; $el = '--:--'
+            if ($st.progress) {
+                $line = [string]$st.progress.line
+                if ($null -ne $st.progress.elapsed_s) {
+                    $s = [int][Math]::Floor([double]$st.progress.elapsed_s)
+                    $el = '{0:D2}:{1:D2}' -f [int][Math]::Floor($s / 60), ($s % 60)
+                }
+            }
+            $final = @('done', 'failed', 'error') -contains $state
+            if ((-not $final) -or $Follow) {
+                if ("$state|$line" -ne $prev -or ([DateTime]::UtcNow - $last).TotalSeconds -ge $beat) {
+                    Note ('[{0}] {1,-8} {2}' -f $el, $state, $line)
+                    $prev = "$state|$line"; $last = [DateTime]::UtcNow
+                }
+            }
+            if ($final) {
+                if ($Follow) { Write-Output "status: $state" }
+                return
+            }
+        }
+        if (-not $Follow -and -not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { return }
+        Start-Sleep -Milliseconds ([int]($iv * 1000))
+    }
+}
+
 
 $cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
 $rest = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)] | ForEach-Object { [string]$_ }) } else { @() }
 
 switch ($cmd) {
-    'status' { Read-TaskFile $rest[0] 'status.json'; exit 0 }
+    'status' {
+        $follow = @($rest | Where-Object { $_ -eq '--follow' -or $_ -eq '-f' }).Count -gt 0
+        $sid = @($rest | Where-Object { $_ -ne '--follow' -and $_ -ne '-f' }) | Select-Object -First 1
+        if (-not $follow) { Read-TaskFile $sid 'status.json'; exit 0 }
+        if (-not $sid -or $sid -cnotmatch '^[A-Za-z0-9_-]+$') { Fail 'usage: .\agent.bat status <task-id> [--follow]' }
+        if (-not (Test-Path -LiteralPath (Join-Path (Get-TaskDir $sid) 'status.json'))) { Fail "no such task: $sid" }
+        Invoke-ProgressLoop $sid 0 -Follow
+        exit 0
+    }
+    # Internal entry point: progress lines of `run` (a separate process sharing the console).
+    # usage: _progress <task-id> <wrapper-pid>
+    '_progress' {
+        if ($rest.Count -lt 2) { Fail 'usage: .\agent.bat _progress <task-id> <wrapper-pid>' }
+        Invoke-ProgressLoop $rest[0] ([int]$rest[1])
+        exit 0
+    }
     'logs'   { Read-TaskFile $rest[0] 'events.jsonl'; exit 0 }
     'sync'   {
         if ($rest.Count -lt 2) { Fail 'usage: .\agent.bat sync <task-id> <dir>' }
@@ -620,6 +682,7 @@ $pass.Add('--task-id'); $pass.Add($id)
 $tarPath = $null
 $listPath = $null
 $liveProc = $null
+$progressProc = $null
 $liveLog = $null
 $chatReturned = $false
 $rc = 0
@@ -694,10 +757,19 @@ try {
             -RedirectStandardOutput $liveOut -RedirectStandardError $liveLog
         $null = $liveProc.Handle  # keep the handle so ExitCode is readable after exit
     }
+    if ($cmd -eq 'run' -and $env:AGENT_PROGRESS -ne '0') {
+        # Progress lines on stderr while the task runs (AGENT_PROGRESS=0: off), from a
+        # separate PowerShell process sharing this console; the final JSON stays on stdout.
+        $hostExe = (Get-Process -Id $PID).Path
+        $pargs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-Arg $PSCommandPath),
+                   '_progress', $id, "$PID")
+        $progressProc = Start-Process -FilePath $hostExe -ArgumentList $pargs -NoNewWindow -PassThru
+    }
     Invoke-Orchestrator (@($cmd) + $pass.ToArray())
     $rc = $LASTEXITCODE
     $chatReturned = $true
 } finally {
+    if ($progressProc -and -not $progressProc.HasExited) { try { $progressProc.Kill() } catch { } }
     if ($tarPath) { Remove-Item -LiteralPath $tarPath -Force -ErrorAction SilentlyContinue }
     if ($listPath) { Remove-Item -LiteralPath $listPath -Force -ErrorAction SilentlyContinue }
     if ($liveProc -and -not $liveProc.HasExited -and -not $chatReturned) {
