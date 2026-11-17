@@ -100,7 +100,32 @@ Khi `run` hoặc `chat` kết thúc, wrapper áp các thay đổi trong `changes
 
 Với `./agent chat --workspace DIR` (không có `--no-sync`), sau mỗi lần mirror orchestrator ghi một snapshot `results/tasks/<id>/live/<seq>/` (hard link, `000000` là `input/`) cùng `live/<seq>.changes` (định dạng như `changes.txt`). Một vòng lặp nền của wrapper, cứ ~2 giây, áp từng snapshot theo thứ tự vào `DIR` bằng cùng quy tắc merge 3 chiều ở trên (base = snapshot trước), rồi xoá snapshot đã áp. Vòng lặp **không ghi ra terminal**; log nằm ở `results/tasks/<id>/live-sync.log`. Xung đột vẫn tạo `<file>.agent-<id>`.
 
-Khi thoát chat, wrapper đợi vòng lặp áp nốt các snapshot còn lại (tối đa ~60 s, theo `live/DONE`), in một dòng tổng kết kèm đường dẫn log rồi xoá `live/`. Bước `sync_back` cuối chat không chạy nữa vì base đã đổi theo từng snapshot; mã thoát giữ nguyên (`0` / `3` / `4` / mã của task). `run` vẫn đồng bộ một lần khi kết thúc.
+#### Chiều ngược lại: sửa của bạn → agent
+
+Trong lúc chat, file bạn sửa trong `DIR` (sửa tay, editor, `git pull`, thêm/xoá file) cũng được gửi lên `/sandbox/work`. Mỗi vòng (~2 giây), cùng vòng lặp nền đó:
+
+1. Tìm các file thường có mtime mới hơn vòng trước và khác snapshot vừa áp, cùng các file của snapshot đã có trong `DIR` ở vòng trước nhưng nay đã bị xoá.
+2. Lọc giống bước upload: bỏ `.git`, `node_modules`, `.venv`, `__pycache__`, `.pytest_cache`, `<file>.agent-<id>` và tên `--input`. Với git repo thì chỉ giữ file git không ignore (trừ khi có `--all-files`). Symlink không được gửi.
+3. Ghi một batch `results/tasks/<id>/push/<n>/` gồm `rows` (định dạng `changes.txt`), `new/` (bản của bạn) và `base/` (bản trong snapshot). Mỗi lúc chỉ có một batch đang chờ.
+
+Ở lần mirror kế tiếp (mỗi `CHAT_SYNC_SECONDS` giây), orchestrator áp batch vào sandbox, kiểm tra 3 chiều ngay **bên trong sandbox**:
+
+| Trạng thái file trong sandbox | Kết quả |
+|---|---|
+| vẫn giống `base` (hoặc giống lần bạn đẩy trước) | ghi bản của bạn / xoá theo bạn |
+| đã giống bản của bạn | không làm gì |
+| agent đã sửa từ sau `base` | **conflict**: không ghi đè gì; bản của bạn giữ nguyên trong `DIR`, bản của agent về sau qua live sync thành `<file>.agent-<id>` |
+| là thư mục, symlink, hoặc có thư mục cha là symlink | conflict, không ghi |
+
+Kết quả từng file nằm trong `push/<n>.result` và `live-sync.log` (`> path` = đã gửi, `! path` = conflict). Snapshot kế tiếp có kèm `live/<seq>.echo`: danh sách các dòng chỉ mang lại chính sửa đổi của bạn. Wrapper bỏ qua các dòng này, nên nếu bạn sửa tiếp file trước khi snapshot về thì bản mới hơn không bị ghi đè và không sinh conflict giả.
+
+Giới hạn:
+
+- File sửa mà vẫn giữ mtime cũ (ví dụ `cp -p`, `touch -r`) không được phát hiện.
+- Sửa đổi trong khoảng ~`CHAT_SYNC_SECONDS` giây cuối trước khi thoát chat có thể chưa kịp lên sandbox. File của bạn vẫn giữ nguyên trong `DIR`; log ghi `push batch ... not answered`.
+- `AGENT_LIVE_PUSH=0` tắt chiều này (chỉ còn agent → `DIR`).
+
+Khi thoát chat, wrapper đợi vòng lặp áp nốt các snapshot còn lại (tối đa ~60 s, theo `live/DONE`), in một dòng tổng kết kèm đường dẫn log (có số sửa đổi của bạn đã gửi lên agent) rồi xoá `live/` và `push/`. Bước `sync_back` cuối chat không chạy nữa vì base đã đổi theo từng snapshot; mã thoát giữ nguyên (`0` / `3` / `4` / mã của task). `run` vẫn đồng bộ một lần khi kết thúc.
 
 ### Tiếp tục một chat (`--resume`)
 

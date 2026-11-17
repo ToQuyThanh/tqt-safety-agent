@@ -495,7 +495,7 @@ case "$cmd" in
   _live-sync)
           [ -n "${2:-}" ] || die "usage: ./agent _live-sync <task-id> <dir> [skip...]"
           trap _live_cleanup EXIT
-          SYNC_RESULTS_DIR=${AGENT_RESULTS_DIR:-results}
+          SYNC_RESULTS_DIR=${AGENT_RESULTS_DIR:-results} _live_all_files=${AGENT_ALL_FILES:-0}
           _live_start "$@"; src=0; _live_finish || src=$?; exit $src ;;
   run|chat)
     workspace=""; sync=1; all_files=0; resume=""; inputs=(); input_names=(); pass=()
@@ -542,6 +542,10 @@ case "$cmd" in
     # instead of once at the end.
     live=0
     if [ "$cmd" = chat ] && [ -n "$workspace" ] && [ $sync -eq 1 ]; then live=1; pass+=(--live); fi
+    if [ $live -eq 1 ]; then
+      # Taken before the upload: your edits from now on are sent to the agent (_live_push).
+      _live_stamp0=$(mktemp "${TMPDIR:-/tmp}/agent-stamp.XXXXXX"); _live_all_files=$all_files
+    fi
     list=""
     trap '_live_cleanup; if [ -n "$list" ]; then rm -f "$list"; fi' EXIT
     trap 'exit 130' INT; trap 'exit 143' TERM

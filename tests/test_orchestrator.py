@@ -866,6 +866,61 @@ class P2LivePush(Base):
         self.assertFalse((self.tdir / "push" / "000001").exists())
 
 
+class P3LivePushRoundTrip(Base):
+    """Issue #8 end to end: the real ./agent live loop and the real orchestrator side."""
+
+    def test_P3_user_edit_reaches_sandbox_and_agent_edit_reaches_workspace(self):
+        task_id = "0123456789ab"
+        name = f"chat-{task_id}"
+        work = self.make_box(name)
+        tdir = self.data / "tasks" / task_id
+        ws = self.tmp / "ws"
+        for root in (tdir / "input", work, ws):
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "a.txt").write_text("a0")
+            (root / "b.txt").write_text("b0")
+        snaps = o.LiveSnapshots(tdir)
+        snaps.start(tdir / "input")
+        env = dict(os.environ, AGENT_RESULTS_DIR=str(self.data), AGENT_LIVE_INTERVAL="0.1",
+                   AGENT_LIVE_DRAIN="30")
+        loop = subprocess.Popen([str(REPO / "agent"), "_live-sync", task_id, str(ws)], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+
+        def tick() -> None:  # one mirror round of the orchestrator
+            o.apply_pushes(name, tdir, snaps, tdir / "stderr.log")
+            if o.pull_work(name, tdir, log=tdir / "stderr.log", quiet=True):
+                snaps.snapshot(tdir / "work")
+
+        def until(cond, what: str) -> None:
+            for _ in range(100):
+                tick()
+                if cond():
+                    return
+                time.sleep(0.1)
+            self.fail(f"timed out waiting for {what}; log: {(tdir / 'live-sync.log').read_text()}")
+
+        try:
+            until(lambda: (tdir / ".push-scan" / "prev").exists(), "the first push round")
+            time.sleep(0.2)
+            (ws / "a.txt").write_text("user")              # the user edits a.txt ...
+            (work / "b.txt").write_text("agent")           # ... while the agent edits b.txt
+            until(lambda: (work / "a.txt").read_text() == "user" and (ws / "b.txt").read_text() == "agent",
+                  "both edits to cross over")
+            (ws / "a.txt").write_text("user2")             # edited again: never clobbered by the echo
+            until(lambda: (work / "a.txt").read_text() == "user2", "the second edit")
+            for _ in range(5):
+                tick()
+                time.sleep(0.1)
+        finally:
+            snaps.done()
+            out = loop.communicate(timeout=60)[0].decode()
+        self.assertEqual(loop.returncode, 0, out)
+        self.assertEqual((ws / "a.txt").read_text(), "user2")
+        self.assertEqual((ws / "b.txt").read_text(), "agent")
+        self.assertEqual(sorted(p.name for p in ws.iterdir()), ["a.txt", "b.txt"], "conflict copies written")
+        self.assertIn("0 conflicts, 0 failed; 2 of your edits sent to the agent", out)
+
+
 class FakeTTY:
     def isatty(self) -> bool:
         return True

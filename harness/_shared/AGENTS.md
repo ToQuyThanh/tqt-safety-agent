@@ -20,6 +20,9 @@ your final report.
 - `.git` is never returned to the user, only the files are. Do not rely on
   commits as deliverables.
 - Everything you leave in `/sandbox/work` is returned to the user when the task ends.
+- In a chat the user may edit files in `/sandbox/work` while you work (their
+  edits are synced in every few seconds). Re-read a file before editing it if
+  you last read it a while ago, and do not undo changes you did not make.
   Write deliverables there; put throwaway scratch files in `/tmp`.
 - Working files: plans, scan results, notes, command logs and anything a reviewer
   would need to check your work go in `/sandbox/artifacts/` (e.g. `notes/plan.md`,
