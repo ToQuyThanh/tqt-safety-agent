@@ -6,7 +6,8 @@
 #       --workspace DIR     contents of DIR become the workspace (/sandbox/work, a git repo
 #                           whose first commit is the upload); the agent's changes are synced
 #                           back into DIR: at the end (run) or every few seconds while
-#                           chatting (chat; log: results/tasks/<id>/live-sync.log)
+#                           chatting (chat; log: results/tasks/<id>/live-sync.log); while
+#                           chatting, your own edits in DIR are sent to the agent too
 #       --no-sync           do not write changes back into --workspace
 #       --resume TASK-ID    continue an earlier chat (its conversation, and its files unless
 #                           --workspace is given); --workspace defaults to the folder TASK-ID
@@ -112,7 +113,8 @@ _sync_copy() {
 #                                               removed are removed too)
 #   you also changed it while the agent ran  -> yours kept; agent's copy saved as <file>.agent-<id>
 #   you deleted a file the agent modified    -> not recreated; agent's copy as <file>.agent-<id>
-# Top-level names in skip-name (the --input paths) are never written into <dir>.
+# Top-level names in skip-name (the --input paths) are never written into <dir>, nor are
+# the paths listed in $_sa_echo (newline-framed; live sync: the user's own pushed edits).
 # The rows are not trusted: rows that break the contract, have a .git path component or
 # do not match <base-dir> and <new-dir> are refused, and nothing is written or deleted
 # outside <dir> or through a symlink.
@@ -122,7 +124,7 @@ _sync_apply() {
   local base_d=$1 new_d=$2 rows_f=$3 dir=$4 id=$5; shift 5
   local line op path top s skip dst new base par
   local bl="${base_d##*/}/" nl="${new_d##*/}/" rl=${rows_f##*/}
-  local n_ok=0 n_conf=0 n_skip=0 n_fail=0 i rows=0
+  local n_ok=0 n_conf=0 n_skip=0 n_echo=0 n_fail=0 i rows=0 nl=$'\n'
   local -a dels=() puts=() put_ops=()
   _sa_ok=0 _sa_conf=0 _sa_fail=1
   _sp_r1=$dir _sp_r2="$new_d" _sp_r3="$base_d" _sp_k1="" _sp_k2="" _sp_k3=""
@@ -144,6 +146,7 @@ _sync_apply() {
     top=${path%%/*}; skip=0
     for s in ${1+"$@"}; do [ "$top" = "$s" ] && skip=1; done
     if [ $skip -eq 1 ]; then n_skip=$((n_skip + 1)); continue; fi
+    case ${_sa_echo:-} in *"$nl$path$nl"*) n_echo=$((n_echo + 1)); continue ;; esac
     if [ "$op" = D ]; then dels+=("$path"); else puts+=("$path"); put_ops+=("$op"); fi
   done < "$rows_f"
 
@@ -257,6 +260,7 @@ _sync_apply() {
   _flush
 
   local extra=""; [ $n_skip -gt 0 ] && extra=", $n_skip --input files not synced"
+  [ $n_echo -gt 0 ] && extra="$extra, $n_echo of your own edits"
   echo "synced into $dir: $n_ok applied, $n_conf conflicts, $n_fail failed$extra" >&2
   unset -f _fail _conf _queue _flush _done_one _done_all _prune
   _sa_ok=$n_ok _sa_conf=$n_conf _sa_fail=$n_fail
@@ -278,40 +282,154 @@ sync_back() {
 
 # Live sync during `chat --workspace` (orchestrator `chat --live`). The orchestrator keeps
 # <task>/live/: 000000/ = input/, then after each mirror pull that changed work/ it writes
-# <seq>.changes (rows from snapshot seq-1 to seq) and then the snapshot dir <seq>/ (a dir's
-# existence means its .changes is complete); at chat end it writes DONE = the final seq.
+# <seq>.echo (optional: rows that only carry back your own pushed edits), <seq>.changes
+# (rows from snapshot seq-1 to seq) and then the snapshot dir <seq>/ (a dir's existence
+# means its .changes is complete); at chat end it writes DONE = the final seq.
 # _live_loop <task-dir> <dst-dir> <id> <state-file> [skip-name...] applies the snapshots in
-# order (base = previous snapshot), deletes each applied base, and exits once the seq in
-# DONE is applied (or when the wrapper process is gone). It runs in the background with
-# all output going to a log file: it must never write to the terminal (pi's TUI owns it).
-# State file: "<applied-seq> <snapshots> <applied> <conflicts> <failed> <worst-rc> <drained>".
+# order (base = previous snapshot), deletes each applied base, sends your own edits the
+# other way (_live_push), and exits once the seq in DONE is applied (or when the wrapper
+# process is gone). It runs in the background with all output going to a log file: it
+# must never write to the terminal (pi's TUI owns it).
+# State file: "<applied-seq> <snapshots> <applied> <conflicts> <failed> <worst-rc> <drained> <pushed>".
 _live_loop() {
   local t=$1 dir=$2 id=$3 state=$4; shift 4
-  local live="$t/live" cur=0 nxt a b d rc worst=0 n=0 ok=0 conf=0 fail=0 drained=0
+  local live cur=0 nxt a b d rc worst=0 n=0 ok=0 conf=0 fail=0 drained=0
   local iv=${AGENT_LIVE_INTERVAL:-2} wrapper=$$
+  t=$(cd "$t" && pwd); live="$t/live"
+  _lp_wait="" _lp_n=1 _lp_sent=0 _lp_git=0 _lp_scan="$t/.push-scan"
+  if [ "${AGENT_LIVE_PUSH:-1}" = 1 ]; then
+    rm -rf "$_lp_scan"; mkdir -p "$_lp_scan"
+    # Edits made since the upload count: start from the stamp taken before staging.
+    if [ -n "${_live_stamp0:-}" ] && [ -f "$_live_stamp0" ]; then cp -p "$_live_stamp0" "$_lp_scan/stamp"
+    else : > "$_lp_scan/stamp"; fi
+    if [ "${_live_all_files:-0}" != 1 ] \
+       && [ "$(git -C "$dir" rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then _lp_git=1; fi
+  fi
   while :; do
     while :; do
       nxt=$((cur + 1)); a=$(printf %06d "$cur"); b=$(printf %06d "$nxt")
       [ -d "$live/$b" ] || break
       echo "== snapshot $b ($(date '+%H:%M:%S'))"
+      _sa_echo=""
+      if [ -f "$live/$b.echo" ]; then _sa_echo=$'\n'$(cat "$live/$b.echo")$'\n'; fi
       rc=0; _sync_apply "$live/$a" "$live/$b" "$live/$b.changes" "$dir" "$id" ${1+"$@"} || rc=$?
+      _sa_echo=""
       if [ "$rc" -gt "$worst" ]; then worst=$rc; fi
       n=$((n + 1)) ok=$((ok + _sa_ok)) conf=$((conf + _sa_conf)) fail=$((fail + _sa_fail))
-      rm -rf "$live/$a" "$live/$a.changes"
+      rm -rf "$live/$a" "$live/$a.changes" "$live/$a.echo"
       cur=$nxt
-      echo "$cur $n $ok $conf $fail $worst $drained" > "$state"
+      echo "$cur $n $ok $conf $fail $worst $drained $_lp_sent" > "$state"
     done
     if [ -f "$live/DONE" ]; then
       d=$(tr -cd 0-9 < "$live/DONE")
       if [ -n "$d" ] && [ $((10#$d)) -le "$cur" ]; then
-        drained=1; echo "$cur $n $ok $conf $fail $worst $drained" > "$state"
+        drained=1; echo "$cur $n $ok $conf $fail $worst $drained $_lp_sent" > "$state"
+        [ -n "$_lp_wait" ] && echo "== push batch $_lp_wait not answered before the chat ended (your files are unchanged)"
         echo "== done: snapshot $(printf %06d "$cur") applied"
         return 0
       fi
+    elif [ "${AGENT_LIVE_PUSH:-1}" = 1 ] && [ -d "$live/$(printf %06d "$cur")" ]; then
+      _live_push "$t" "$dir" "$live/$(printf %06d "$cur")" ${1+"$@"} || echo "  !! push round failed"
+      echo "$cur $n $ok $conf $fail $worst $drained $_lp_sent" > "$state"
     fi
     kill -0 "$wrapper" 2>/dev/null || return 0
     sleep "$iv"
   done
+}
+
+# _live_push <task-dir> <dst-dir> <base-dir> [skip-name...]: one round of the other
+# direction: your edits in <dst-dir> while chatting are sent to /sandbox/work.
+# A round picks the regular files modified since the previous round (mtime newer than
+# a stamp file) that differ from <base-dir> (the snapshot last applied), plus files of
+# <base-dir> that were in <dst-dir> last round and are gone now, and hands them to the
+# orchestrator as a batch (one in flight at a time):
+#   <task>/push/<n>/rows         changes.txt rows (A|M|D <TAB> path)
+#   <task>/push/<n>/new/<path>   your version (A, M)
+#   <task>/push/<n>/base/<path>  <base-dir>'s version (M, D)
+# The orchestrator writes a file into the sandbox only while the sandbox copy still equals
+# the base (or your previous push), i.e. the agent has not changed it since; otherwise it
+# is a conflict: nothing is overwritten, and the agent's version arrives here through live
+# sync as <file>.agent-<id>. It answers in <task>/push/<n>.result
+# (ok|same|conflict|refused|error <TAB> path).
+# Same selection as the upload: no .git, node_modules, .venv, __pycache__, .pytest_cache,
+# <file>.agent-<id> or --input names, and in a git work tree only files git does not ignore
+# (unless --all-files). Uses the _lp_* variables of _live_loop.
+_live_push() {
+  local t=$1 dir=$2 base=$3; shift 3
+  local push="$t/push" sc=$_lp_scan res line st p op top s skip bt nrows=0 sent=0 nconf=0 nbad=0
+  if [ -n "$_lp_wait" ]; then
+    res="$push/$_lp_wait.result"
+    [ -f "$res" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+      st=${line%%$'\t'*}; p=${line#*$'\t'}
+      case $st in
+        ok)       sent=$((sent + 1)); echo "  > $p" ;;
+        same)     ;;
+        conflict) nconf=$((nconf + 1))
+                  echo "  ! $p: changed in the sandbox too -> not sent (yours kept here, the agent's version arrives as $p.agent-<id>)" ;;
+        *)        nbad=$((nbad + 1)); echo "  !! $p: not sent ($st)" ;;
+      esac
+    done < "$res"
+    echo "pushed batch $_lp_wait: $sent sent, $nconf conflicts, $nbad failed"
+    rm -f "$res"; _lp_wait=""; _lp_sent=$((_lp_sent + sent))
+  fi
+  # Files of the base that were here last round (first round: the base itself).
+  [ -f "$sc/prev" ] || (cd "$base" && find . -type f -print) | sed 's|^\./||' | LC_ALL=C sort > "$sc/prev"
+  : > "$sc/stamp.next"  # taken before the scan: edits made during it are seen next round
+  (cd "$dir" && find . \( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ \
+      -o -name .pytest_cache \) -prune -o -type f -newer "$sc/stamp" -print) \
+    | sed 's|^\./||' | LC_ALL=C sort > "$sc/mod"
+  if [ $_lp_git -eq 1 ] && [ -s "$sc/mod" ]; then
+    tr '\n' '\0' < "$sc/mod" | git -C "$dir" check-ignore --stdin -z 2>/dev/null | tr '\0' '\n' \
+      | LC_ALL=C sort > "$sc/ignored" || true
+    LC_ALL=C comm -23 "$sc/mod" "$sc/ignored" > "$sc/mod.kept"; mv -f "$sc/mod.kept" "$sc/mod"
+  fi
+  (cd "$dir" && find . \( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ \
+      -o -name .pytest_cache \) -prune -o \( -type f -o -type l \) -print) \
+    | sed 's|^\./||' | LC_ALL=C sort > "$sc/now"
+  (cd "$base" && find . -type f -print) | sed 's|^\./||' | LC_ALL=C sort > "$sc/base"
+  LC_ALL=C comm -12 "$sc/prev" "$sc/base" | LC_ALL=C comm -23 - "$sc/now" > "$sc/del"
+
+  bt="$push/.tmp-$(printf %06d "$_lp_n")"
+  rm -rf "$bt"; mkdir -p "$bt/new" "$bt/base" || return 1
+  : > "$bt/rows"
+  _sp_r1="" _sp_r2="" _sp_r3="" _sp_k1="" _sp_k2="" _sp_k3=""  # no stale _sync_parents cache
+  while IFS= read -r p; do
+    _sync_path_ok "$p" || continue
+    case $p in $AGENT_COPY_GLOB) continue ;; esac
+    top=${p%%/*}; skip=0
+    for s in ${1+"$@"}; do [ "$top" = "$s" ] && skip=1; done
+    [ $skip -eq 0 ] || continue
+    [ -f "$dir/$p" ] && [ ! -L "$dir/$p" ] || continue
+    op=A
+    if _sync_parents "$base" "$p" && [ -f "$base/$p" ] && [ ! -L "$base/$p" ]; then
+      cmp -s "$dir/$p" "$base/$p" && continue  # e.g. an agent change applied by live sync
+      op=M
+      mkdir -p "$(dirname "$bt/base/$p")" && { ln "$base/$p" "$bt/base/$p" 2>/dev/null \
+        || cp -p "$base/$p" "$bt/base/$p"; } || continue
+    fi
+    mkdir -p "$(dirname "$bt/new/$p")" && cp -p "$dir/$p" "$bt/new/$p" || continue
+    printf '%s\t%s\n' "$op" "$p" >> "$bt/rows"; nrows=$((nrows + 1))
+  done < "$sc/mod"
+  while IFS= read -r p; do
+    _sync_path_ok "$p" || continue
+    top=${p%%/*}; skip=0
+    for s in ${1+"$@"}; do [ "$top" = "$s" ] && skip=1; done
+    [ $skip -eq 0 ] || continue
+    _sync_parents "$base" "$p" && [ -f "$base/$p" ] && [ ! -L "$base/$p" ] || continue
+    mkdir -p "$(dirname "$bt/base/$p")" && { ln "$base/$p" "$bt/base/$p" 2>/dev/null \
+      || cp -p "$base/$p" "$bt/base/$p"; } || continue
+    printf 'D\t%s\n' "$p" >> "$bt/rows"; nrows=$((nrows + 1))
+  done < "$sc/del"
+  if [ $nrows -gt 0 ]; then
+    mv "$bt" "$push/$(printf %06d "$_lp_n")" || return 1
+    _lp_wait=$(printf %06d "$_lp_n"); _lp_n=$((_lp_n + 1))
+    echo "== push batch $_lp_wait ($(date '+%H:%M:%S')): $nrows of your changes"
+  else
+    rm -rf "$bt"
+  fi
+  mv -f "$sc/stamp.next" "$sc/stamp"
+  mv -f "$sc/now" "$sc/prev"
 }
 
 # _live_start <id> <dir> [skip-name...]: start _live_loop in the background.
@@ -322,21 +440,22 @@ _live_start() {
   _live_t="${SYNC_RESULTS_DIR:-results}/tasks/$id"; _live_log="$_live_t/live-sync.log"
   _live_dir=$dir
   _live_state=$(mktemp "${TMPDIR:-/tmp}/agent-live.XXXXXX")
-  echo "0 0 0 0 0 0 0" > "$_live_state"
+  echo "0 0 0 0 0 0 0 0" > "$_live_state"
   _live_loop "$_live_t" "$dir" "$id" "$_live_state" ${1+"$@"} >> "$_live_log" 2>&1 < /dev/null &
   _live_pid=$!
 }
 _live_finish() {
-  local end=$((SECONDS + ${AGENT_LIVE_DRAIN:-60})) cur n ok conf fail worst drained
+  local end=$((SECONDS + ${AGENT_LIVE_DRAIN:-60})) cur n ok conf fail worst drained pushed
   while kill -0 "$_live_pid" 2>/dev/null && [ $SECONDS -lt $end ]; do sleep 1; done
   if kill -0 "$_live_pid" 2>/dev/null; then kill "$_live_pid" 2>/dev/null || true; fi
   wait "$_live_pid" 2>/dev/null || true
   _live_pid=""
-  read -r cur n ok conf fail worst drained < "$_live_state" || true
+  read -r cur n ok conf fail worst drained pushed < "$_live_state" || true
   rm -f "$_live_state"; _live_state=""
+  rm -rf "$_live_t/push" "$_live_t/.push-scan"
   if [ "${drained:-0}" = 1 ]; then
     rm -rf "$_live_t/live"
-    echo "live sync into $_live_dir: $n snapshots, $ok applied, $conf conflicts, $fail failed (log: $_live_log)" >&2
+    echo "live sync into $_live_dir: $n snapshots, $ok applied, $conf conflicts, $fail failed; ${pushed:-0} of your edits sent to the agent (log: $_live_log)" >&2
     return "${worst:-4}"
   fi
   echo "agent: live sync did not finish (applied through snapshot $(printf %06d "${cur:-0}")); unapplied snapshots kept in $_live_t/live (log: $_live_log)" >&2
@@ -349,8 +468,9 @@ _live_cleanup() {
     echo "agent: live sync stopped; unapplied snapshots kept in $_live_t/live (log: $_live_log)" >&2
   fi
   if [ -n "${_live_state:-}" ]; then rm -f "$_live_state"; fi
+  if [ -n "${_live_stamp0:-}" ]; then rm -f "$_live_stamp0"; fi
 }
-_live_pid="" _live_state=""
+_live_pid="" _live_state="" _live_stamp0="" _live_all_files=0
 
 cmd=${1:-}; shift || true
 case "$cmd" in
