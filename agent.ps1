@@ -1,6 +1,14 @@
 # PowerShell port of ./agent (CLI wrapper around the orchestrator container).
 #
-#   .\agent.bat run "<prompt>" [options]          run a task and wait for it
+#   .\agent.bat run "<prompt>" [options]          run a task and wait for it. In a console it
+#                                                first refines the prompt and asks up to 3
+#                                                questions (scope, done criteria, limits), then
+#                                                runs without asking anything else
+#       --yes, -y           run: skip those questions (also AGENT_PREFLIGHT=0, or redirected I/O)
+#       --json              run: print the final status as JSON (the default when output is
+#                           redirected); in a console the result is shown as text and command
+#                           traces go to results\tasks\<id>\orchestrator.log
+#                           (AGENT_VERBOSE=1 keeps them on screen; NO_COLOR=1: no colours)
 #   .\agent.bat chat ["<first prompt>"] [options]  interactive pi TUI in a sandbox
 #       --workspace DIR     contents of DIR become the workspace (/sandbox/work, a git repo
 #                           whose first commit is the upload); the agent's changes are synced
@@ -64,8 +72,8 @@ function Protect-NativeArgs([string[]]$a) {
 
 # Output flows straight to the caller; read $LASTEXITCODE afterwards.
 function Invoke-Orchestrator([string[]]$OrchArgs) {
-    # chat needs a TTY: no -T for it.
-    $tflag = if ($OrchArgs[0] -eq 'chat') { @() } else { @('-T') }
+    # chat and preflight (questions before a run) need a TTY: no -T for them.
+    $tflag = if ($OrchArgs[0] -eq 'chat' -or $OrchArgs[0] -eq 'preflight') { @() } else { @('-T') }
     $full = @('compose', 'exec') + $tflag + @('orchestrator', 'python', '/app/orchestrator.py') + (Protect-NativeArgs $OrchArgs)
     & docker @full
 }
@@ -557,7 +565,9 @@ function Invoke-ProgressLoop([string]$Id, [int]$ParentPid, [switch]$Follow) {
 
 
 $cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
-$rest = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)] | ForEach-Object { [string]$_ }) } else { @() }
+# Typed array: an `if` expression unrolls a one-element array into a bare string, and
+# $rest[0] would then be its first character (`run "hello"` sent the prompt "h").
+[string[]]$rest = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)] | ForEach-Object { [string]$_ }) } else { @() }
 
 switch ($cmd) {
     'status' {
@@ -623,6 +633,8 @@ $inputs = New-Object System.Collections.Generic.List[string]
 $inputNames = New-Object System.Collections.Generic.List[string]
 $pass = New-Object System.Collections.Generic.List[string]
 $resume = $null
+$ask = $true
+$json = $false
 for ($i = 0; $i -lt $rest.Count; $i++) {
     switch ($rest[$i]) {
         '--workspace' {
@@ -642,6 +654,8 @@ for ($i = 0; $i -lt $rest.Count; $i++) {
         }
         '--no-sync' { $doSync = $false }
         '--all-files' { $allFiles = $true }
+        { $_ -eq '--yes' -or $_ -eq '-y' } { $ask = $false }
+        '--json' { if ($cmd -eq 'run') { $json = $true } }
         '--resume' {
             $i++
             if ($i -ge $rest.Count -or $rest[$i] -cnotmatch '^[A-Za-z0-9_-]+$') { Fail '--resume needs a task id' }
@@ -683,6 +697,7 @@ $tarPath = $null
 $listPath = $null
 $liveProc = $null
 $progressProc = $null
+$savedEncoding = $null
 $liveLog = $null
 $chatReturned = $false
 $rc = 0
@@ -757,6 +772,26 @@ try {
             -RedirectStandardOutput $liveOut -RedirectStandardError $liveLog
         $null = $liveProc.Handle  # keep the handle so ExitCode is readable after exit
     }
+    $fmt = @()
+    if ($cmd -eq 'run') {
+        $console = -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
+        # Readable output in a console; JSON for scripts, redirects and --json.
+        if (-not $json -and -not [Console]::IsOutputRedirected) {
+            $fmt = @('--format', 'text')
+            # ANSI colours only where they render (Windows Terminal); NO_COLOR turns them off.
+            if ($env:NO_COLOR -or -not $env:WT_SESSION) { $fmt += '--no-color' }
+            if ($env:AGENT_VERBOSE -eq '1') { $fmt += '--verbose' }
+            # The orchestrator writes UTF-8 (Vietnamese text, check marks): show it as such.
+            $savedEncoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+        }
+        # Preflight: questions before the run, none during it (prompt-refiner +
+        # autorun-preflight skills). Needs a console; on cancel nothing runs (exit 130).
+        if ($ask -and $env:AGENT_PREFLIGHT -ne '0' -and $console) {
+            Invoke-Orchestrator (@('preflight') + $pass.ToArray() + $fmt)
+            if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE; $chatReturned = $true; exit $rc }
+        }
+    }
     if ($cmd -eq 'run' -and $env:AGENT_PROGRESS -ne '0') {
         # Progress lines on stderr while the task runs (AGENT_PROGRESS=0: off), from a
         # separate PowerShell process sharing this console; the final JSON stays on stdout.
@@ -765,11 +800,12 @@ try {
                    '_progress', $id, "$PID")
         $progressProc = Start-Process -FilePath $hostExe -ArgumentList $pargs -NoNewWindow -PassThru
     }
-    Invoke-Orchestrator (@($cmd) + $pass.ToArray())
+    Invoke-Orchestrator (@($cmd) + $pass.ToArray() + $fmt)
     $rc = $LASTEXITCODE
     $chatReturned = $true
 } finally {
     if ($progressProc -and -not $progressProc.HasExited) { try { $progressProc.Kill() } catch { } }
+    if ($savedEncoding) { [Console]::OutputEncoding = $savedEncoding }
     if ($tarPath) { Remove-Item -LiteralPath $tarPath -Force -ErrorAction SilentlyContinue }
     if ($listPath) { Remove-Item -LiteralPath $listPath -Force -ErrorAction SilentlyContinue }
     if ($liveProc -and -not $liveProc.HasExited -and -not $chatReturned) {
