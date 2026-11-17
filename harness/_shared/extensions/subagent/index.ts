@@ -19,6 +19,12 @@
  *   - every run is recorded under $TQT_ARTIFACT_DIR/subagents/ (task, model,
  *     status, usage, full transcript) so a finished task can be reviewed and
  *     re-validated later.
+ *   - stability: per-child timeout (TQT_SUBAGENT_TIMEOUT_S), concurrency 2 with a
+ *     random start stagger, task passed on stdin (no argv size limit), outputs and
+ *     chain {previous} truncated to the model-size cap, stopReason "length" is a
+ *     failure, cwd validated, stderr bounded, and tool details carry display-only
+ *     slim transcripts (the full transcript is in the artifact JSON) with updates
+ *     throttled to one per second.
  */
 
 import { spawn } from "node:child_process";
@@ -43,21 +49,43 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import {
+	appendCapped,
+	createThrottle,
+	envSeconds,
+	shareBudget,
+	sleep,
+	slimMessages,
+	staggerDelayMs,
+	validateCwd,
+} from "./helpers.ts";
 
 const MAX_PARALLEL_TASKS = 8;
-const MAX_CONCURRENCY = 4;
+// 2 children at once plus a random start stagger: 4 simultaneous children caused 429 storms (H3).
+const MAX_CONCURRENCY = 2;
+const STAGGER_MAX_MS = 1500;
 const COLLAPSED_ITEM_COUNT = 10;
-const PER_TASK_OUTPUT_CAP = 50 * 1024;
 const TRUNCATION_NOTICE_RESERVE = 256;
+// A child that runs longer than this is aborted and reported as failed (0 disables).
+const CHILD_TIMEOUT_S = envSeconds("TQT_SUBAGENT_TIMEOUT_S", 900);
+// tool_execution_update events are written to events.jsonl; keep them rare and small.
+const UPDATE_INTERVAL_MS = 1000;
+// Display-only transcript copies in tool details: final result vs. streaming updates.
+const SLIM_FINAL = { maxMessages: 12, maxTextBytes: 1024, maxFinalBytes: 4 * 1024, maxArgChars: 200 };
+const SLIM_PARTIAL = { maxMessages: 6, maxTextBytes: 512, maxFinalBytes: 1024, maxArgChars: 120 };
+type SlimOptions = typeof SLIM_FINAL;
+const SLIM_STDERR = 2 * 1024;
+// Subagents may only run inside the sandbox (or the session cwd when run elsewhere).
+const CWD_ROOTS = ["/sandbox"];
 const MAX_DEPTH = 1; // main agent -> subagent, no deeper
 const DEPTH = Number(process.env.TQT_SUBAGENT_DEPTH ?? "0") || 0;
 const ARTIFACT_DIR = process.env.TQT_ARTIFACT_DIR;
 const STDERR_KEEP = 20 * 1024;
 let runCounter = 0;
 
-/** Persist one subagent run for later review. Never throws. */
-async function recordRun(result: SingleResult, cwd: string, startedAt: string): Promise<void> {
-	if (!ARTIFACT_DIR) return;
+/** Persist one subagent run for later review. Returns the .md path. Never throws. */
+async function recordRun(result: SingleResult, cwd: string, startedAt: string): Promise<string | undefined> {
+	if (!ARTIFACT_DIR) return undefined;
 	try {
 		const dir = path.join(ARTIFACT_DIR, "subagents");
 		await fs.promises.mkdir(dir, { recursive: true });
@@ -80,7 +108,8 @@ async function recordRun(result: SingleResult, cwd: string, startedAt: string): 
 			stderr: result.stderr.slice(-STDERR_KEEP),
 			messages: result.messages,
 		};
-		await fs.promises.writeFile(path.join(dir, `${base}.json`), JSON.stringify(record, null, 2));
+		// No pretty indent: transcripts can be several MB.
+		await fs.promises.writeFile(path.join(dir, `${base}.json`), JSON.stringify(record));
 		const md = [
 			`# ${result.agent} - ${result.status}`,
 			"",
@@ -102,8 +131,10 @@ async function recordRun(result: SingleResult, cwd: string, startedAt: string): 
 		await fs.promises.writeFile(path.join(dir, `${base}.md`), md);
 		const { messages: _m, stderr: _s, ...summary } = record;
 		await fs.promises.appendFile(path.join(dir, "index.jsonl"), JSON.stringify({ file: base, ...summary }) + "\n");
+		return path.join(dir, `${base}.md`);
 	} catch {
 		/* recording must never break the tool */
+		return undefined;
 	}
 }
 
@@ -231,6 +262,8 @@ interface SingleResult {
 	errorMessage?: string;
 	terminationSignal?: NodeJS.Signals;
 	step?: number;
+	/** Artifact .md with the full task and output (when TQT_ARTIFACT_DIR is set). */
+	artifact?: string;
 }
 
 interface SubagentDetails {
@@ -286,28 +319,36 @@ function getResultOutput(result: SingleResult): string {
 	return isFailedResult(result) ? getFailureEvidence(result) : getFinalOutput(result.messages) || "(no output)";
 }
 
-function truncateParallelOutput(output: string): string {
-	const byteLength = Buffer.byteLength(output, "utf8");
-	if (byteLength <= PER_TASK_OUTPUT_CAP) return output;
-
-	let truncated = output.slice(0, PER_TASK_OUTPUT_CAP);
-	while (Buffer.byteLength(truncated, "utf8") > PER_TASK_OUTPUT_CAP) {
-		truncated = truncated.slice(0, -1);
-	}
-	return `${truncated}\n\n[Output truncated: ${byteLength - Buffer.byteLength(truncated, "utf8")} bytes omitted. Full output preserved in tool details.]`;
+function fullOutputHint(where?: string): string {
+	return where ? `Full output: ${where}` : "Full output in /sandbox/artifacts/subagents/";
 }
 
-function truncateModelOutput(output: string): string {
-	const initial = truncateHead(output);
+/** Keeps the head of `output` within maxBytes/maxLines, notice included. */
+function truncateToBudget(output: string, maxBytes: number, maxLines: number, where?: string): string {
+	const initial = truncateHead(output, { maxBytes, maxLines });
 	if (!initial.truncated) return output;
 
 	const body = truncateHead(output, {
-		maxLines: DEFAULT_MAX_LINES - 2,
-		maxBytes: DEFAULT_MAX_BYTES - TRUNCATION_NOTICE_RESERVE,
+		maxLines: Math.max(1, maxLines - 2),
+		maxBytes: Math.max(0, maxBytes - TRUNCATION_NOTICE_RESERVE),
 	});
 	const omittedBytes = initial.totalBytes - body.outputBytes;
-	const notice = `[Output truncated: ${omittedBytes} bytes omitted. Full output preserved in tool details.]`;
+	const notice = `[Output truncated: ${omittedBytes} bytes omitted. ${fullOutputHint(where)}]`;
 	return body.content ? `${body.content}\n\n${notice}` : notice;
+}
+
+/** Model-size cap (same as pi's built-in tools: DEFAULT_MAX_BYTES / DEFAULT_MAX_LINES). */
+function truncateModelOutput(output: string, where?: string): string {
+	return truncateToBudget(output, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, where);
+}
+
+/** Display-only copy for tool details (renderer + events.jsonl). */
+function slimResult(result: SingleResult, slim: SlimOptions = SLIM_FINAL): SingleResult {
+	return {
+		...result,
+		messages: slimMessages(result.messages as any, slim) as unknown as Message[],
+		stderr: result.stderr.slice(-SLIM_STDERR),
+	};
 }
 
 type DisplayItem = { type: "text"; text: string } | { type: "toolCall"; name: string; args: Record<string, any> };
@@ -380,6 +421,8 @@ type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 interface DispatchDefaults {
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
+	/** Directories a subagent cwd must lie under. */
+	cwdRoots: string[];
 }
 
 interface ProcessOutcome {
@@ -434,6 +477,7 @@ async function runSingleAgent(
 	signal: AbortSignal | undefined,
 	onUpdate: OnUpdateCallback | undefined,
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
+	staggerMs = 0,
 ): Promise<SingleResult> {
 	if (signal?.aborted) {
 		return createUnstartedResult(agentName, task, step, "aborted", "Subagent was aborted before starting");
@@ -450,6 +494,12 @@ async function runSingleAgent(
 			"failed",
 			`Unknown agent: "${agentName}". Available agents: ${available}.`,
 		);
+	}
+	const cwdError = validateCwd(effectiveCwd, dispatchDefaults.cwdRoots);
+	if (cwdError) return createUnstartedResult(agentName, task, step, "failed", cwdError);
+
+	if (staggerMs > 0 && !(await sleep(staggerMs, signal))) {
+		return createUnstartedResult(agentName, task, step, "aborted", "Subagent was aborted before starting");
 	}
 
 	const startedAt = new Date().toISOString();
@@ -477,11 +527,16 @@ async function runSingleAgent(
 		step,
 	};
 
-	const emitUpdate = () => {
+	// makeDetails slims the transcript; the throttle keeps tool_execution_update events rare.
+	const updates = createThrottle(() => {
+		const text = getFinalOutput(currentResult.messages);
 		onUpdate?.({
-			content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
+			content: [{ type: "text", text: text ? truncateModelOutput(text) : "(running...)" }],
 			details: makeDetails([currentResult]),
 		});
+	}, UPDATE_INTERVAL_MS);
+	const emitUpdate = () => {
+		if (onUpdate) updates.call();
 	};
 
 	try {
@@ -498,15 +553,19 @@ async function runSingleAgent(
 			return currentResult;
 		}
 
-		args.push(`Task: ${task}`);
+		// The task goes in on stdin (pi uses piped stdin as the prompt): argv is limited
+		// (E2BIG around 128 KB per argument) and chain {previous} can be large.
+		const prompt = `Task: ${task}`;
 		emitUpdate();
 		let wasAborted = false;
+		let timedOut = false;
 		const outcome = await new Promise<ProcessOutcome>((resolve) => {
 			const invocation = getPiInvocation(args);
 			let settled = false;
 			let exited = false;
 			let closed = false;
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
+			let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 			let buffer = "";
 
 			const processLine = (line: string) => {
@@ -549,6 +608,7 @@ async function runSingleAgent(
 				settled = true;
 				closed = true;
 				if (killTimer) clearTimeout(killTimer);
+				if (timeoutTimer) clearTimeout(timeoutTimer);
 				if (signal) signal.removeEventListener("abort", abortProcess);
 				resolve(result);
 			};
@@ -566,7 +626,7 @@ async function runSingleAgent(
 					cwd: effectiveCwd,
 					env: { ...process.env, TQT_SUBAGENT_DEPTH: String(DEPTH + 1) },
 					shell: false,
-					stdio: ["ignore", "pipe", "pipe"],
+					stdio: ["pipe", "pipe", "pipe"],
 				});
 			} catch (error) {
 				finish({
@@ -583,8 +643,12 @@ async function runSingleAgent(
 				buffer = lines.pop() || "";
 				for (const line of lines) processLine(line);
 			});
+			proc.stdin?.on("error", () => {
+				/* child exited before reading stdin; reported through close/exit */
+			});
+			proc.stdin?.end(prompt);
 			proc.stderr?.on("data", (data) => {
-				currentResult.stderr += data.toString();
+				currentResult.stderr = appendCapped(currentResult.stderr, data.toString(), STDERR_KEEP);
 			});
 			proc.on("exit", () => {
 				exited = true;
@@ -597,16 +661,26 @@ async function runSingleAgent(
 				finish({ code: null, signal: null, spawnError: error });
 			});
 
+			if (CHILD_TIMEOUT_S > 0) {
+				timeoutTimer = setTimeout(() => {
+					timedOut = true;
+					abortProcess();
+				}, CHILD_TIMEOUT_S * 1000);
+			}
 			if (signal) {
 				if (signal.aborted) abortProcess();
 				else signal.addEventListener("abort", abortProcess, { once: true });
 			}
 		});
+		updates.cancel();
 
 		currentResult.exitCode = outcome.code;
 		currentResult.terminationSignal = outcome.signal ?? undefined;
 
-		if (wasAborted) {
+		if (timedOut) {
+			currentResult.status = "failed";
+			currentResult.errorMessage = `Subagent timed out after ${CHILD_TIMEOUT_S}s (TQT_SUBAGENT_TIMEOUT_S) and was stopped. Its output is incomplete.`;
+		} else if (wasAborted) {
 			currentResult.status = "aborted";
 			currentResult.errorMessage ||= "Subagent was aborted";
 		} else if (outcome.spawnError) {
@@ -622,12 +696,17 @@ async function runSingleAgent(
 			currentResult.status = "aborted";
 		} else if (currentResult.stopReason === "error") {
 			currentResult.status = "failed";
+		} else if (currentResult.stopReason === "length") {
+			currentResult.status = "failed";
+			currentResult.errorMessage ||=
+				"Subagent stopped at the model's output token limit (stopReason length); its output is incomplete.";
 		} else {
 			currentResult.status = "completed";
 		}
-		await recordRun(currentResult, effectiveCwd, startedAt);
+		currentResult.artifact = await recordRun(currentResult, effectiveCwd, startedAt);
 		return currentResult;
 	} finally {
+		updates.cancel();
 		if (tmpPromptPath) {
 			try {
 				fs.unlinkSync(tmpPromptPath);
@@ -694,6 +773,7 @@ export default function (pi: ExtensionAPI) {
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
+				cwdRoots: [...CWD_ROOTS, ctx.cwd],
 			};
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
@@ -705,10 +785,11 @@ export default function (pi: ExtensionAPI) {
 			const modeCount = Number(hasChain) + Number(hasTasks) + Number(hasSingle);
 
 			const makeDetails =
-				(mode: "single" | "parallel" | "chain", forceError = false) =>
+				(mode: "single" | "parallel" | "chain", forceError = false, slim: SlimOptions = SLIM_FINAL) =>
 				(results: SingleResult[]): SubagentDetails => ({
 					mode,
-					results,
+					// Display-only copies: details end up in events.jsonl and the session file.
+					results: results.map((r) => slimResult(r, slim)),
 					isError: forceError || results.some(isFailedResult),
 				});
 
@@ -774,7 +855,8 @@ export default function (pi: ExtensionAPI) {
 
 				for (let i = 0; i < params.chain.length; i++) {
 					const step = params.chain[i];
-					const taskWithContext = step.task.replace(/\{previous\}/g, previousOutput);
+					// Function replacement: "$&" etc. in the output must stay literal.
+					const taskWithContext = step.task.replace(/\{previous\}/g, () => previousOutput);
 
 					// Create update callback that includes all previous results
 					const chainUpdate: OnUpdateCallback | undefined = onUpdate
@@ -785,7 +867,7 @@ export default function (pi: ExtensionAPI) {
 									const allResults = [...results, currentResult];
 									onUpdate({
 										content: partial.content,
-										details: makeDetails("chain")(allResults),
+										details: makeDetails("chain", false, SLIM_PARTIAL)(allResults),
 									});
 								}
 							}
@@ -799,7 +881,7 @@ export default function (pi: ExtensionAPI) {
 						i + 1,
 						signal,
 						chainUpdate,
-						makeDetails("chain"),
+						makeDetails("chain", false, SLIM_PARTIAL),
 					);
 					results.push(result);
 
@@ -810,19 +892,26 @@ export default function (pi: ExtensionAPI) {
 							content: [
 								{
 									type: "text",
-									text: truncateModelOutput(`Chain stopped at step ${i + 1} (${step.agent}): ${errorMsg}`),
+									text: truncateModelOutput(
+								`Chain stopped at step ${i + 1} (${step.agent}): ${errorMsg}`,
+								result.artifact,
+							),
 								},
 							],
 							details: makeDetails("chain")(results),
 						};
 					}
-					previousOutput = getFinalOutput(result.messages);
+					// Bounded like any tool output; the full text stays in the step's artifact.
+					previousOutput = truncateModelOutput(getFinalOutput(result.messages), result.artifact);
 				}
 				return {
 					content: [
 						{
 							type: "text",
-							text: truncateModelOutput(getFinalOutput(results[results.length - 1].messages) || "(no output)"),
+							text: truncateModelOutput(
+								getFinalOutput(results[results.length - 1].messages) || "(no output)",
+								results[results.length - 1].artifact,
+							),
 						},
 					],
 					details: makeDetails("chain")(results),
@@ -858,7 +947,7 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 
-				const emitParallelUpdate = () => {
+				const parallelUpdates = createThrottle(() => {
 					if (onUpdate) {
 						const running = allResults.filter((result) => result.status === "running").length;
 						const pending = allResults.filter((result) => result.status === "pending").length;
@@ -870,11 +959,13 @@ export default function (pi: ExtensionAPI) {
 									text: `Parallel: ${done}/${allResults.length} done, ${running} running, ${pending} pending...`,
 								},
 							],
-							details: makeDetails("parallel")([...allResults]),
+							details: makeDetails("parallel", false, SLIM_PARTIAL)([...allResults]),
 						});
 					}
-				};
+				}, UPDATE_INTERVAL_MS);
+				const emitParallelUpdate = () => parallelUpdates.call();
 
+				const staggered = params.tasks.length > 1;
 				const results = await mapWithConcurrencyLimit(params.tasks, MAX_CONCURRENCY, async (t, index) => {
 					const result = await runSingleAgent(
 						dispatchDefaults,
@@ -890,16 +981,20 @@ export default function (pi: ExtensionAPI) {
 								emitParallelUpdate();
 							}
 						},
-						makeDetails("parallel"),
+						makeDetails("parallel", false, SLIM_PARTIAL),
+						staggered ? staggerDelayMs(STAGGER_MAX_MS) : 0,
 					);
 					allResults[index] = result;
-					emitParallelUpdate();
+					parallelUpdates.flush(); // a child finished: always report it
 					return result;
 				});
+				parallelUpdates.cancel();
 
 				const successCount = results.filter((r) => !isFailedResult(r)).length;
+				// Each child gets an equal share of the model-size cap (H4).
+				const share = shareBudget(DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, results.length, 1024);
 				const summaries = results.map((r) => {
-					const output = truncateParallelOutput(getResultOutput(r));
+					const output = truncateToBudget(getResultOutput(r), share.maxBytes, share.maxLines, r.artifact);
 					const status =
 						isFailedResult(r) && r.stopReason && r.stopReason !== "end"
 							? `${r.status} (${r.stopReason})`
@@ -910,7 +1005,9 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: `Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}`,
+							text: truncateModelOutput(
+								`Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}`,
+							),
 						},
 					],
 					details: makeDetails("parallel")(results),
@@ -926,7 +1023,7 @@ export default function (pi: ExtensionAPI) {
 					undefined,
 					signal,
 					onUpdate,
-					makeDetails("single"),
+					makeDetails("single", false, SLIM_PARTIAL),
 				);
 				const isError = isFailedResult(result);
 				if (isError) {
@@ -935,7 +1032,7 @@ export default function (pi: ExtensionAPI) {
 						content: [
 							{
 								type: "text",
-								text: truncateModelOutput(`Agent ${result.stopReason || result.status}: ${errorMsg}`),
+								text: truncateModelOutput(`Agent ${result.stopReason || result.status}: ${errorMsg}`, result.artifact),
 							},
 						],
 						details: makeDetails("single")([result]),
@@ -945,7 +1042,7 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: truncateModelOutput(getFinalOutput(result.messages) || "(no output)"),
+							text: truncateModelOutput(getFinalOutput(result.messages) || "(no output)", result.artifact),
 						},
 					],
 					details: makeDetails("single")([result]),

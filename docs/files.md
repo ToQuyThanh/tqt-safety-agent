@@ -56,10 +56,10 @@ Kết quả nằm ở:
 results/tasks/<id>/
 ├── status.json     trạng thái, model/policy/profile, summary, usage (token, cost)
 ├── events.jsonl    toàn bộ event của pi (tool call, message…) để audit
-├── stderr.log      stderr của pi
+├── stderr.log      stderr của pi + cảnh báo của tar khi kéo kết quả về (file không đọc được bị bỏ qua)
 ├── input/          workspace TRƯỚC khi agent chạy (base để so sánh / merge)
 ├── work/           workspace SAU khi chạy = bản mirror của /sandbox/work  ← kết quả
-├── changes.txt     danh sách thay đổi: A (thêm) / M (sửa) / D (xoá) <TAB> đường dẫn
+├── changes.txt     danh sách thay đổi: A (thêm) / M (sửa) / D (xoá) <TAB> đường dẫn (xem quy ước bên dưới)
 ├── changes.patch   unified diff của các thay đổi (để review)
 ├── prompt.txt      prompt đầy đủ
 ├── artifacts/      working files: notes/, logs/, subagents/ (KHÔNG sync về --workspace)
@@ -76,14 +76,41 @@ Khi `run` hoặc `chat` kết thúc, wrapper áp các thay đổi trong `changes
 | Agent | Bạn (trong lúc agent chạy) | Kết quả trong `--workspace` |
 |---|---|---|
 | Thêm / sửa file | Không đụng vào | Ghi bản của agent |
-| Xoá file | Không đụng vào | Xoá |
+| Xoá file | Không đụng vào | Xoá. Thư mục agent đã xoá hẳn, nếu trống ở máy bạn, cũng bị xoá |
 | Thêm / sửa file | Cũng sửa file đó | **Giữ bản của bạn**; bản của agent lưu thành `<file>.agent-<id>` |
+| Sửa file | Đã xoá file đó | **Không tạo lại**; bản của agent lưu thành `<file>.agent-<id>` |
 | Xoá file | Đã sửa file đó | Giữ file, báo lại |
+| Đổi thư mục `a/` thành file `a` (hoặc ngược lại) | Không đụng vào `a` | Thay đúng kiểu mới |
+| Đổi thư mục `a/` thành file `a` | Có thêm/sửa file trong `a/` | Giữ `a/` của bạn; file của agent lưu thành `a.agent-<id>` |
 
 - Các thư mục không được upload (`.git`, `node_modules`, `.venv`, `__pycache__`) không bao giờ bị động tới.
-- File đưa vào bằng `--input` không được chép ngược vào workspace.
+- File đưa vào bằng `--input` không được chép ngược vào workspace. Vì vậy tên của `--input` **không được trùng**
+  với một mục ở cấp cao nhất của `--workspace` (và hai `--input` không được trùng tên). Nếu trùng, wrapper dừng
+  ngay trước khi upload và báo lỗi, vì nếu chạy tiếp thì thay đổi của agent trên mục đó sẽ bị bỏ qua.
+- Các bản `<file>.agent-<id>` (`<id>` gồm 12 ký tự hex) **không được upload** ở lần chạy sau. Hãy tự xem rồi xoá chúng.
 - Áp lại bằng tay, hoặc áp vào một thư mục khác: `./agent sync <task-id> <dir>` (Windows: `.\agent.bat sync <task-id> <dir>`).
+  Biến môi trường `AGENT_RESULTS_DIR` đổi thư mục `results` mà lệnh `sync` đọc (dùng cho test).
 - Trong lúc `chat`, `results/tasks/<id>/work/` được cập nhật mỗi `CHAT_SYNC_SECONDS` giây (mặc định 5, đặt `0` để chỉ cập nhật khi thoát). Thư mục `--workspace` chỉ được ghi **khi thoát chat**, để không ghi đè lên file bạn đang sửa.
+
+**An toàn.** Bước sync không tin `changes.txt` (file này sinh ra từ cây file do agent tạo). Mỗi dòng phải có dạng
+`A|M|D<TAB>đường-dẫn`. Đường dẫn phải là đường dẫn tương đối kiểu posix, không có thành phần rỗng, `.` hay `..`,
+và không chứa TAB, CR hay LF. Ngoài ra dòng phải khớp với cây file thật: `A`/`M` cần một file thường trong `work/`,
+`M`/`D` cần file đó trong `input/`, còn `D` thì file không được còn trong `work/`. Dòng nào sai sẽ bị từ chối và tính là lỗi.
+Wrapper không bao giờ ghi hay xoá ngoài `--workspace`, và không ghi xuyên qua symlink: nếu một thư mục cha trong
+workspace là symlink thì dòng đó bị từ chối, còn nếu chính file đích là symlink thì xử lý như xung đột. Một bước lỗi
+(ví dụ file chỉ đọc) không làm dừng cả quá trình. Wrapper luôn in dòng tổng kết `N applied, C conflicts, F failed`.
+
+**Mã thoát** của `run`, `chat` và `sync`:
+
+| Mã | Ý nghĩa |
+|---|---|
+| `0` | Task xong và sync sạch |
+| khác 0 từ task (thường là `1`) | Task lỗi. Ưu tiên mã này dù sync ra sao |
+| `2` | Sai cách dùng (ví dụ `--input` trùng tên) |
+| `3` | Sync có xung đột: đã ghi các bản `<file>.agent-<id>` |
+| `4` | Sync có lỗi: dòng `changes.txt` bị từ chối, copy/xoá thất bại, hoặc thiếu `changes.txt` |
+
+Test của bước sync (không cần docker): `bash tests/test_sync.sh`.
 
 ## 2. HTTP API, dùng từ máy khác qua SSH tunnel / Tailscale
 
@@ -124,9 +151,24 @@ curl -o out.tar.gz $API/tasks/b373cdc6e26a/output.tar.gz && tar -xzf out.tar.gz 
 ```
 
 Mỗi upload có thể dùng cho nhiều task. Mỗi task nhận một bản sao riêng của upload.
+Symlink trỏ ra ngoài upload (đường dẫn tuyệt đối hoặc `..`) bị bỏ qua và liệt kê trong `warnings`
+của response; file thường có đường dẫn `..` vẫn làm cả upload bị từ chối (400).
 
 ## 3. Lưu ý
 
 - Agent chỉ ghi được trong `/sandbox` và `/tmp`. Context chung đã dặn agent để kết quả trong `/sandbox/work`.
 - Không upload secret. Sandbox chặn egress, nhưng nội dung file vẫn được gửi cho Gemini như một phần context.
-- `results/` không tự dọn. Xoá bằng tay: `rm -rf results/tasks/<id> results/uploads/<id>`.
+- `results/tasks/` không tự dọn. Xoá bằng tay: `rm -rf results/tasks/<id>`. Upload gửi qua CLI bị xoá ngay sau khi
+  chép vào `input/`. Khi orchestrator khởi động, upload HTTP (`results/uploads/`) và file tạm `results/.incoming/`
+  cũ hơn `UPLOAD_TTL_HOURS` (mặc định 24) bị xoá.
+- `changes.txt`: mỗi dòng `OP<TAB>PATH`, `OP` là `A|M|D`, `PATH` là đường dẫn tương đối kiểu posix, UTF-8, không bắt đầu
+  bằng `/`, không có thành phần rỗng / `.` / `..`, không chứa `\n` `\r` `\t`. File nào có tên vi phạm (vd. tên chứa xuống
+  dòng, tên không phải UTF-8) không được ghi vào `changes.txt` mà được liệt kê trong `skipped_paths` của `status.json`,
+  nên không được sync về `--workspace`. Đổi quyền thực thi (`chmod +x`) cũng tính là `M`.
+- Số sandbox chạy cùng lúc (`MAX_PARALLEL_SANDBOXES`) tính chung cho HTTP API và mọi lệnh `./agent run/chat/review`
+  (khoá file trong `results/.slots/`). Task chờ slot có trạng thái `queued`.
+- Orchestrator khởi động lại (hoặc bị kill) giữa chừng: task đang chạy được ghi `status: error`,
+  `error: "orchestrator restarted"` và sandbox của nó bị xoá khi orchestrator lên lại. Task bị `SIGTERM`/`SIGHUP`
+  ghi `error: "interrupted (SystemExit)"`. Hết `TASK_TIMEOUT_SECONDS`: `status: failed`, `error: "timeout"`, phần việc
+  đã làm vẫn được kéo về `work/`. Câu trả lời cuối bị cắt (`stopReason: length`) cũng là `failed`; lỗi LLM (vd. 429)
+  mà pi đã tự retry thành công thì không tính.

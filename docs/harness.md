@@ -89,17 +89,55 @@ description: Build a markdown report with charts from CSV/Excel data. Use when a
 
 Đây là lớp chặn **phụ**. Ranh giới bảo mật thật là OpenShell (Landlock, seccomp, network policy). Extension này dùng để fail sớm, trả lý do rõ ràng cho model và giữ secret khỏi transcript:
 
-- Chặn lệnh bash: `rm -rf /`, `~`, `/sandbox`; `printenv`/`env`; đọc `/proc/*/environ`; `nc`/`socat`/`telnet`; `curl … | sh`; `sudo`.
+- Chặn lệnh bash: `rm -rf /`, `~`, `/sandbox`; `printenv`/`env`/`export -p`; `echo $..._KEY`/`_TOKEN`/...; đọc `/proc/*/environ`; `nc`/`ncat`/`socat`/`telnet`; `curl … | sh`; `sudo`/`su`.
+  Luật chỉ khớp ở **đầu một lệnh** (đầu chuỗi, sau `;`, `&&`, `||`, `|`, `$(`, backtick, xuống dòng,
+  có thể kèm `VAR=…`, `exec`/`nohup`/`xargs`… và đường dẫn như `/usr/bin/`). Nhờ vậy các lệnh như
+  `cp .env.example .env`, `cd env`, `ls *.nc`, `wget -nc`, `echo $TOKENIZER` không bị chặn nhầm.
+- **Timeout mặc định cho bash:** lệnh bash nào model không đặt `timeout` thì guard đặt `timeout = 600` giây
+  (pi cho phép sửa `event.input` trong `tool_call`, xem `docs/extensions.md` của pi, mục `tool_call`).
+  Đổi bằng env `TQT_BASH_TIMEOUT_S` (`0` = tắt). Subagent cũng nạp guard nên cũng có timeout này.
 - Chặn `write`/`edit` ra ngoài `/sandbox/work`, `/sandbox/artifacts` (working files để review) và `/tmp`.
 - Che (`[REDACTED]`) các chuỗi trông giống API key, token, placeholder của OpenShell trong output của tool.
 
-Thêm luật mới: sửa `BLOCKED_BASH` hoặc `SECRET_PATTERNS`. Một extension mới chỉ cần export default `function (pi) { pi.on("tool_call", ...) }`. Xem [docs extension của pi](https://pi.dev/docs/extensions).
+Thêm luật mới: thêm một dòng vào `BLOCKED_BASH` (dùng `cmd(...)` để neo ở đầu lệnh) hoặc `SECRET_PATTERNS`,
+rồi thêm ca chặn/không chặn vào bảng trong `tests/harness/guard.test.mjs`. Một extension mới chỉ cần export default
+`function (pi) { pi.on("tool_call", ...) }`. Xem [docs extension của pi](https://pi.dev/docs/extensions).
+
+## Test harness (offline)
+
+```bash
+tests/harness/run.sh
+```
+
+- `guard.test.mjs`: bảng lệnh được phép / bị chặn, timeout mặc định, quyền ghi.
+- `subagent-helpers.test.mjs`: hàm thuần của extension subagent (throttle, slim transcript, cwd, stderr).
+- `harness-e2e.test.mjs`: nạp **harness thật** vào `pi` cài trên máy (cùng version với image) và chạy với
+  một provider giả (`fake-llm.mjs`, OpenAI-compatible, trả lời theo kịch bản). Kiểm tra extension nạp
+  không lỗi, timeout bash/subagent, giới hạn output parallel/chain, `stopReason: length`, cwd sai.
+  Bỏ qua nếu không có `pi`.
+- `measure-events.mjs`: đo kích thước `events.jsonl` của một lần chạy 4 scout song song.
+  `TQT_HARNESS_DIR=<thư mục harness khác>` để so với bản cũ (ví dụ `git archive HEAD harness`).
 
 ## Thiết lập đáng chỉnh trong `_shared/settings.json`
 
 | Field | Hiện tại | Ghi chú |
 |---|---|---|
 | `modelThinkingLevels` | hydrogen=low, argon=medium, carbon=high, deepseek-flash=low | Mức thinking theo model |
-| `retry.*` | 4 lần, backoff từ 3s tới 60s | Xử lý lỗi 429 của free tier AI Studio |
+| `retry.*` | agent retry 6 lần, backoff từ 4s tới 60s; `provider.maxRetries: 0` | Xử lý lỗi 429. Theo `docs/settings.md` của pi 1.5.2 (mục Retry): *"Keep `retry.provider.maxRetries` at `0` unless provider-level retries are required. Provider retries can delay Pi from handling quota and usage-limit errors itself."* Trước đây 3 lần provider retry lồng trong 4 lần agent retry làm 429 kéo dài |
 | `compaction.*` | bật | Tóm tắt context khi gần đầy |
 | `defaultProjectTrust` | `never` | Không nạp `.pi/` từ code được upload |
+
+- **Không đặt `enabledModels`.** Field này chỉ dùng cho chọn model lúc khởi động và Ctrl+P cycling
+  (`docs/settings.md`: *"Model patterns used for startup selection and model cycling"*). Orchestrator luôn
+  truyền `--model`, còn pattern của provider chưa có key làm pi in `Warning: No models match pattern ...`
+  ra stderr ở mọi lần chạy. Trong `./agent chat` vẫn đổi model bằng `/model`.
+
+### Giới hạn context/output của Gemini 4
+
+`models.json` **chưa đặt** `contextWindow`/`maxTokens` cho `gemini-4-hydrogen`/`gemini-4-carbon`, nên pi dùng
+mặc định `128000`/`16384` (`docs/models-configuration.md`). TODO(verify): chưa xác minh được giới hạn thật.
+API metadata của Vertex (`GET .../publishers/google/models/<id>`) trả `401 API keys are not supported by this API`
+với `GOOGLE_CLOUD_API_KEY`; AI Studio `models.get` (trả `inputTokenLimit`/`outputTokenLimit`) cần `GEMINI_API_KEY`
+mà `.env` hiện để trống. Khi có giá trị đã kiểm chứng thì thêm `"contextWindow"`, `"maxTokens"` vào từng model.
+Hệ quả của giới hạn mặc định: câu trả lời dài có thể bị cắt với `stopReason: "length"`; extension subagent
+coi trường hợp này là `failed`.
