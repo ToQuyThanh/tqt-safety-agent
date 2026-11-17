@@ -414,7 +414,18 @@ def excluded_path(p: str) -> bool:
     return any(part in PULL_EXCLUDES for part in p.split("/"))
 
 
-def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK, log: Path | None = None) -> bool:
+def _pull_note(msg: str, log: Path | None, quiet: bool) -> None:
+    """Pull progress/failure line: to the terminal, or only to `log` when quiet (chat
+    mirror thread: pi's TUI owns the terminal, any print lands in its input box)."""
+    if quiet and log:
+        with open(log, "a", encoding="utf-8", errors="replace") as f:
+            f.write(msg + "\n")
+    else:
+        print(msg, file=sys.stderr)
+
+
+def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK, log: Path | None = None,
+             quiet: bool = False) -> bool:
     """Mirror a sandbox dir (default /sandbox/work) into `dest` via a tar stream.
     Extracts into a temp dir and swaps it in, so `dest` is never half-written and
     files deleted in the sandbox disappear here too. Unreadable or changing files
@@ -431,8 +442,9 @@ def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK, log: Path | None = 
     script = (f'tar -C "{src}" {excl} --ignore-failed-read --warning=no-file-changed -cf - .; '
               'rc=$?; [ $rc -eq 1 ] && rc=0; exit $rc')
     with (open(log, "ab") if log else tempfile.TemporaryFile()) as errf:
+        # stdin=DEVNULL: never read the user's TTY (the chat mirror runs beside pi's TUI).
         exp = subprocess.Popen(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--", "sh", "-c", script],
-                               stdout=subprocess.PIPE, stderr=errf)
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errf)
         try:
             untar = subprocess.run(["tar", "-C", str(tmp), "--no-same-owner", "-xf", "-"],
                                    stdin=exp.stdout, stderr=errf, check=False, timeout=XFER_TIMEOUT)
@@ -450,7 +462,7 @@ def pull_dir(name: str, dest: Path, src: str = SANDBOX_WORK, log: Path | None = 
             errf.seek(0)
             sys.stderr.write(errf.read()[-2000:].decode(errors="replace"))
     if not ok:
-        print(f"+ pull {name}:{src} failed", file=sys.stderr)
+        _pull_note(f"+ pull {name}:{src} failed", log, quiet)
         shutil.rmtree(tmp, ignore_errors=True)
         return False
     _swap_in(tmp, dest, old)
@@ -610,7 +622,7 @@ def _link_unchanged(prev: Path, tmp: Path, listing: bytes, changed: bytes) -> in
     return reused
 
 
-def _pull_gen(name: str, dest: Path, since: int, log: Path | None) -> int | None:
+def _pull_gen(name: str, dest: Path, since: int, log: Path | None, quiet: bool = False) -> int | None:
     """One pull since generation `since` (-1 = full). Returns the new generation, or
     None on failure (dest untouched)."""
     old = dest.with_name(f".{dest.name}.old")
@@ -620,11 +632,11 @@ def _pull_gen(name: str, dest: Path, since: int, log: Path | None) -> int | None
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
     script = pull_script(SANDBOX_WORK, SANDBOX_PULL, since)
-    ok, mode, listing, changed, why = False, "full", b"", b"", ""
+    ok, mode, listing, changed, why, note = False, "full", b"", b"", "", ""
     with (open(log, "ab") if log else tempfile.TemporaryFile()) as errf:
         # bufsize=0: no read-ahead, so tar gets the stream right after the lists.
         exp = subprocess.Popen(["openshell", "sandbox", "exec", "-n", name, "--no-tty", "--", "sh", "-c", script],
-                               stdout=subprocess.PIPE, stderr=errf, bufsize=0)
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errf, bufsize=0)
         watchdog = threading.Timer(XFER_TIMEOUT, exp.kill)  # bounds the header/list reads too
         watchdog.start()
         try:
@@ -637,7 +649,7 @@ def _pull_gen(name: str, dest: Path, since: int, log: Path | None) -> int | None
             ok = exp.returncode == 0 and untar.returncode == 0
             if ok and mode == "incr":
                 n = _link_unchanged(dest, tmp, listing, changed)
-                print(f"+ pull {name}: {changed.count(0)} changed path(s), {n} reused", file=sys.stderr)
+                note = f"+ pull {name}: {changed.count(0)} changed path(s), {n} reused"
         except subprocess.TimeoutExpired:
             why = f"pull {name}:{SANDBOX_WORK} timed out\n"
             ok = False
@@ -657,9 +669,11 @@ def _pull_gen(name: str, dest: Path, since: int, log: Path | None) -> int | None
             errf.seek(0)
             sys.stderr.write(errf.read()[-2000:].decode(errors="replace"))
     if not ok:
-        print(f"+ pull {name}:{SANDBOX_WORK} (since {since}) failed", file=sys.stderr)
+        _pull_note(f"+ pull {name}:{SANDBOX_WORK} (since {since}) failed", log, quiet)
         shutil.rmtree(tmp, ignore_errors=True)
         return None
+    if note:  # after errf is closed, so the log keeps its order
+        _pull_note(note, log, quiet)
     _swap_in(tmp, dest, old)
     return since + 1
 
@@ -682,18 +696,18 @@ def _write_pull_gen(state: Path, name: str, gen: int) -> None:
     tmp.replace(state)
 
 
-def pull_work(name: str, task_dir: Path, log: Path | None = None) -> bool:
+def pull_work(name: str, task_dir: Path, log: Path | None = None, quiet: bool = False) -> bool:
     """Mirror /sandbox/work into task_dir/work, transferring only what changed since
     the last applied generation; unchanged files are hard links of the previous pull
     (so they keep sharing inodes with input/). Any problem falls back to a full pull.
     Returns False when even that failed (work/ then left untouched)."""
     dest, state = task_dir / "work", task_dir / PULL_STATE
     since = _read_pull_gen(state, name) if dest.is_dir() else -1
-    gen = _pull_gen(name, dest, since, log) if since >= 0 else None
+    gen = _pull_gen(name, dest, since, log, quiet) if since >= 0 else None
     if gen is None:
         if since >= 0:
-            print(f"+ pull {name}: incremental pull failed, falling back to a full pull", file=sys.stderr)
-        gen = _pull_gen(name, dest, -1, log)
+            _pull_note(f"+ pull {name}: incremental pull failed, falling back to a full pull", log, quiet)
+        gen = _pull_gen(name, dest, -1, log, quiet)
     if gen is None:
         return False
     _write_pull_gen(state, name, gen)
@@ -1177,9 +1191,9 @@ def _chat(task_dir: Path, name: str, log: Path, opts: dict, repo: str | None, pr
                     while not stop.wait(delay):
                         t0 = time.monotonic()
                         try:  # never print here: pi's TUI owns the terminal
-                            if pull_work(name, task_dir, log=log) and snaps is not None:
+                            if pull_work(name, task_dir, log=log, quiet=True) and snaps is not None:
                                 snaps.snapshot(task_dir / "work")
-                            pull_dir(name, task_dir / "session", SANDBOX_SESSION_DIR, log=log)
+                            pull_dir(name, task_dir / "session", SANDBOX_SESSION_DIR, log=log, quiet=True)
                         except Exception as exc:  # noqa: BLE001 - keep mirroring
                             with open(log, "a") as f:
                                 f.write(f"mirror: {type(exc).__name__}: {exc}\n")
