@@ -79,6 +79,25 @@ Exit codes (run, chat, sync): the task's exit code when it is non-zero (1 = task
   missing changes.txt). 2 = usage error.
 `
 
+// progName is how the user called us: tqt-agent (installed on PATH), ./agent (the repo
+// launcher, which passes AGENT_PROG) or agent.bat.
+func progName() string {
+	p := os.Getenv("AGENT_PROG")
+	if p == "" {
+		p = strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
+	}
+	if p == "agent" {
+		return "./agent"
+	}
+	return p
+}
+
+// usageText is the help with the caller's command name.
+func usageText() string {
+	prog := progName()
+	return strings.ReplaceAll(strings.Replace(usage, "agent: CLI", prog+": CLI", 1), "\n  agent ", "\n  "+prog+" ")
+}
+
 // usageError exits 2 with "agent: <msg>".
 type usageError string
 
@@ -123,7 +142,7 @@ func Execute() int {
 	case err == nil:
 		return 0
 	case errors.As(err, &ue):
-		fmt.Fprintf(c.stderr, "agent: %s\n", string(ue))
+		fmt.Fprintf(c.stderr, "agent: %s\n", strings.ReplaceAll(string(ue), "usage: agent ", "usage: "+progName()+" "))
 		return 2
 	case errors.As(err, &ec):
 		return int(ec)
@@ -134,7 +153,7 @@ func Execute() int {
 }
 
 // findRoot: AGENT_ROOT (set by the ./agent and agent.bat launchers), else the binary's
-// dir or its parent (bin/agent) when it holds docker-compose.yml, else the binary's dir.
+// dir or its parent (bin/tqt-agent) when it holds docker-compose.yml, else the binary's dir.
 func findRoot() string {
 	if r := os.Getenv("AGENT_ROOT"); r != "" {
 		if abs, err := filepath.Abs(r); err == nil {
@@ -234,10 +253,10 @@ func (c *cli) dispatch(args []string) error {
 	case "run", "chat":
 		return c.runOrChat(cmd, args)
 	case "", "help", "-h", "--help":
-		fmt.Fprint(c.stdout, usage)
+		fmt.Fprint(c.stdout, usageText())
 		return nil
 	}
-	fmt.Fprint(c.stderr, usage)
+	fmt.Fprint(c.stderr, usageText())
 	return exitCode(2)
 }
 
