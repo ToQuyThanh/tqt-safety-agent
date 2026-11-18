@@ -134,7 +134,7 @@ func (c *cli) runOrChat(cmd string, args []string) error {
 	}
 	rc := 0
 	if cmd == "chat" {
-		rc, err = c.orch(true, nil, nil, append([]string{"chat"}, pass...)...)
+		rc, err = c.orchTask(id, true, append([]string{"chat"}, pass...)...)
 	} else {
 		rc, err = c.runTask(id, o, pass)
 	}
@@ -224,9 +224,7 @@ func (c *cli) runTask(id string, o *runOpts, pass []string) (int, error) {
 		}
 	}
 	if o.ask && os.Getenv("AGENT_PREFLIGHT") != "0" && isTerminal(os.Stdin) && isTerminal(os.Stdout) {
-		restore := utf8Input() // answers go to the container's TTY: send them as UTF-8 (#21)
-		rc, err := c.orch(true, nil, nil, append(append([]string{"preflight"}, pass...), fmtArgs...)...)
-		restore()
+		rc, err := c.orchTask(id, true, append(append([]string{"preflight"}, pass...), fmtArgs...)...)
 		if err != nil || rc != 0 || c.interrupted != nil {
 			return rc, err
 		}
@@ -241,7 +239,7 @@ func (c *cli) runTask(id string, o *runOpts, pass []string) (int, error) {
 				envSeconds("AGENT_PROGRESS_INTERVAL", 1), envSeconds("AGENT_PROGRESS_HEARTBEAT", 30), c.stderr, c.stdout)
 		}()
 	}
-	rc, err := c.orch(false, nil, nil, append(append([]string{"run"}, pass...), fmtArgs...)...)
+	rc, err := c.orchTask(id, false, append(append([]string{"run"}, pass...), fmtArgs...)...)
 	stop()
 	wg.Wait()
 	return rc, err
@@ -266,8 +264,22 @@ func (c *cli) liveSyncOnly(id, dir string, skip []string) error {
 }
 
 func signalExit(s os.Signal) int {
-	if s == syscall.SIGTERM {
+	switch s {
+	case syscall.SIGTERM:
 		return 143
+	case syscall.SIGHUP:
+		return 129
 	}
 	return 130
+}
+
+// signalName is the name written into the lease ("stop SIGINT").
+func signalName(s os.Signal) string {
+	switch s {
+	case syscall.SIGTERM:
+		return "SIGTERM"
+	case syscall.SIGHUP:
+		return "SIGHUP"
+	}
+	return "SIGINT"
 }

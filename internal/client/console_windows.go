@@ -4,6 +4,8 @@ package client
 
 import (
 	"os"
+	"os/exec"
+	"syscall"
 
 	"golang.org/x/sys/windows"
 )
@@ -49,3 +51,8 @@ func colorOK() bool { return vtEnabled }
 
 // forward: Windows has no SIGTERM for children; Ctrl-C already reached the console group.
 func forward(p *os.Process, s os.Signal) {}
+
+// ownGroup starts cmd in a new process group: console Ctrl-C events reach only us.
+func ownGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+}
