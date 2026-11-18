@@ -31,6 +31,7 @@ import (
 
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/config"
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/jsonx"
+	"github.com/ToQuyThanh/tqt-safety-agent/internal/lease"
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/task"
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/taskerr"
 )
@@ -94,6 +95,52 @@ func bootstrap(gateway bool) (*app, error) {
 		a.svc.Shell.EnsureGateway(ctx, cfg.GatewayURL)
 	}
 	return a, nil
+}
+
+// watchLease interrupts this command's task when the agent CLI that started it holds a
+// lease (results/.leases/<id>) and stops it or stops renewing it: `docker compose exec`
+// never tells us the client is gone, so the sandbox and its slot would stay taken.
+// Without a lease file (HTTP API, direct `docker compose exec`) nothing is watched.
+// The returned func ends the watch and removes the lease.
+func (a *app) watchLease(id string) func() {
+	if id == "" {
+		return func() {}
+	}
+	p := lease.Path(a.cfg.DataDir, id)
+	if _, err := os.Stat(p); err != nil {
+		return func() {}
+	}
+	ctx, stop := context.WithCancel(a.ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		lost, ok := lease.Watch(ctx, p, a.cfg.LeasePoll, a.cfg.ClientLease)
+		if !ok {
+			return
+		}
+		intr := task.Interrupt{Msg: lost.Msg}
+		if lost.Sig != "" {
+			intr = task.Interrupt{Sig: signalByName(lost.Sig)}
+		}
+		// Same unwinding as a signal: status recorded, sandbox deleted, slot freed.
+		a.cancel(intr)
+	}()
+	return func() {
+		stop()
+		<-done
+		os.Remove(p)
+	}
+}
+
+// signalByName maps the signal name the CLI wrote into its lease.
+func signalByName(name string) os.Signal {
+	switch name {
+	case "SIGINT":
+		return syscall.SIGINT
+	case "SIGHUP":
+		return syscall.SIGHUP
+	}
+	return syscall.SIGTERM
 }
 
 // stdinTTY reports whether stdin is a terminal (Run's assumeTTY overrides it in tests).
@@ -213,6 +260,7 @@ func reviewCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer a.watchLease(o.id)()
 			opts, err := a.cfg.ResolveOptions(o.profile, o.policy, o.model, o.thinking, o.provider)
 			if err != nil {
 				return taskFail(err)

@@ -241,6 +241,13 @@ của response; file thường có đường dẫn `..` vẫn làm cả upload b
   (khoá file trong `results/.slots/`). Task chờ slot có trạng thái `queued`.
 - Orchestrator khởi động lại (hoặc bị kill) giữa chừng: task đang chạy được ghi `status: error`,
   `error: "orchestrator restarted"` và sandbox của nó bị xoá khi orchestrator lên lại. Task bị `SIGTERM`/`SIGHUP`
-  ghi `error: "interrupted (SystemExit)"`. Hết `TASK_TIMEOUT_SECONDS`: `status: failed`, `error: "timeout"`, phần việc
+  ghi `error: "interrupted (SIGTERM)"` (hoặc `SIGHUP`).
+- Dừng `tqt-agent run/chat/review` (Ctrl-C, `kill`, đóng terminal) cũng dừng task trong container: `docker compose exec`
+  không chuyển tín hiệu vào container, nên CLI giữ một "lease" `results/.leases/<id>` (gia hạn mỗi 5 giây). Khi CLI nhận
+  tín hiệu, nó ghi `stop <SIGNAL>`; orchestrator thấy ngay, ghi `error: "interrupted (SIGINT)"`, xoá sandbox và trả slot.
+  Với `run`, Ctrl-C lần đầu chờ việc dọn dẹp xong (vài giây), lần thứ hai thoát ngay (task vẫn được dừng). Nếu CLI chết
+  hẳn (`kill -9`, mất máy), sau `CLIENT_LEASE_SECONDS` giây (mặc định 60) không gia hạn, task bị dừng với
+  `error: "interrupted (the agent CLI went away: ...)"`. Task tạo qua HTTP API không có lease nên không bị ảnh hưởng.
+- Hết `TASK_TIMEOUT_SECONDS`: `status: failed`, `error: "timeout"`, phần việc
   đã làm vẫn được kéo về `work/`. Câu trả lời cuối bị cắt (`stopReason: length`) cũng là `failed`; lỗi LLM (vd. 429)
   mà pi đã tự retry thành công thì không tính.

@@ -58,6 +58,7 @@ func taskCmd(name string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer a.watchLease(f.taskID)()
 			switch name {
 			case "preflight":
 				return a.preflight(prompt, f)

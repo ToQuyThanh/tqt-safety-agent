@@ -19,6 +19,7 @@ import (
 
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/config"
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/fsx"
+	"github.com/ToQuyThanh/tqt-safety-agent/internal/lease"
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/openshell"
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/status"
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/task"
@@ -136,6 +137,66 @@ func TestO1SigtermSighupRecordStatusAndDeleteSandbox(t *testing.T) {
 			eq(t, exists(e.box("task-"+id)), false, "sandbox left behind")
 		})
 	}
+}
+
+// The agent CLI's `docker compose exec` never forwards signals nor ends the command
+// when the CLI dies: the lease (results/.leases/<id>) is what stops the task, so its
+// sandbox and slot do not stay taken.
+func TestO1LeaseStopOrStaleStopsTaskAndDeletesSandbox(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		t.Run(map[bool]string{false: "stop", true: "stale"}[stale], func(t *testing.T) {
+			e := setup(t)
+			id := randID()
+			leaseFile := lease.Path(e.data, id)
+			write(t, leaseFile, "alive 0\n") // written once, never renewed
+			t.Setenv("FAKE_PI_SCRIPT", "echo started > started.txt; sleep 30")
+			t.Setenv("CLIENT_LEASE_SECONDS", map[bool]string{false: "3600", true: "2"}[stale])
+			cmd := exec.Command(filepath.Join(binDir, "orchestrator"), "run", "long task", "--task-id", id)
+			errLog := filepath.Join(e.tmp, "run-stderr.log")
+			f, err := os.Create(errLog)
+			must(t, err)
+			defer f.Close()
+			cmd.Stderr = f
+			t0 := time.Now()
+			must(t, cmd.Start())
+			if !stale { // the CLI got Ctrl-C while pi ran
+				started := filepath.Join(e.box("task-"+id), "sandbox", "work", "started.txt")
+				waitFor(t, 30*time.Second, func() bool { return exists(started) }, func() string {
+					data, _ := os.ReadFile(errLog)
+					return string(data)
+				})
+				write(t, leaseFile, "stop SIGINT\n")
+			}
+			err = cmd.Wait()
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) {
+				t.Fatalf("exit: %v", err)
+			}
+			if d := time.Since(t0); d > 20*time.Second {
+				t.Fatalf("task ran on for %v after the lease ended", d)
+			}
+			eq(t, ee.ExitCode(), 130)
+			want := "interrupted (SIGINT)"
+			if stale {
+				want = "interrupted (the agent CLI went away: no heartbeat for 2s)"
+			}
+			st := e.status(id)
+			eq(t, st.Str("status")+"|"+st.Str("error"), "error|"+want)
+			eq(t, exists(e.box("task-"+id)), false, "sandbox left behind")
+			eq(t, exists(leaseFile), false, "lease left behind")
+		})
+	}
+}
+
+// Without a lease file (HTTP API, a direct `docker compose exec`) nothing is watched.
+func TestO1NoLeaseRunsToTheEnd(t *testing.T) {
+	e := setup(t)
+	id := randID()
+	t.Setenv("CLIENT_LEASE_SECONDS", "0.2")
+	t.Setenv("FAKE_PI_SCRIPT", "sleep 1; echo hi > out.txt")
+	_, stderr, code := e.cli(nil, "run", "short task", "--task-id", id)
+	eq(t, code, 0, stderr)
+	eq(t, e.status(id).Str("status"), "done")
 }
 
 func TestO1ServeShutdownStopsActiveTasks(t *testing.T) {

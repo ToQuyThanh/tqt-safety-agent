@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"golang.org/x/term"
+
+	"github.com/ToQuyThanh/tqt-safety-agent/internal/lease"
 )
 
 const usage = `agent: CLI around the orchestrator container.
@@ -116,9 +118,11 @@ type cli struct {
 	stderr  io.Writer
 	ctx     context.Context
 	sig     chan os.Signal
-	// interrupted is the Ctrl-C / SIGTERM received while a child ran (exit 130 / 143
-	// once it is done).
+	// interrupted is the Ctrl-C / SIGTERM / SIGHUP received while a child ran (exit
+	// 130 / 143 / 129 once it is done).
 	interrupted os.Signal
+	// lease is held while an orchestrator task command runs (orchTask).
+	lease *lease.Holder
 }
 
 // Execute runs the agent CLI and returns the exit code.
@@ -130,7 +134,8 @@ func Execute() int {
 	c.ctx, cancel = context.WithCancel(context.Background())
 	defer cancel()
 	c.sig = make(chan os.Signal, 2)
-	signal.Notify(c.sig, os.Interrupt, syscall.SIGTERM)
+	// SIGHUP: a closed terminal must stop the task too, not just kill this process.
+	signal.Notify(c.sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(c.sig)
 	restore := setupConsole()
 	defer restore()
@@ -355,7 +360,7 @@ func (c *cli) review(args []string) error {
 		return usageError("usage: agent review <task-id> [--policy P] [--model M] ...")
 	}
 	id := newID()
-	rc, err := c.orch(false, nil, nil, append(append([]string{"review"}, args...), "--task-id", id)...)
+	rc, err := c.orchTask(id, false, append(append([]string{"review"}, args...), "--task-id", id)...)
 	if err != nil {
 		return err
 	}
@@ -380,11 +385,43 @@ func (c *cli) compose(tty bool, in io.Reader, args ...string) error {
 // orchestrator orchestrator <args>`. tty is needed by chat and preflight.
 func (c *cli) orch(tty bool, in io.Reader, out io.Writer, args ...string) (int, error) {
 	full := []string{"compose", "exec"}
-	if !tty {
+	if tty {
+		// Keys typed into the container's TTY (chat TUI, preflight answers) must arrive
+		// as UTF-8, or Vietnamese text from a cp1252/cp1258 console breaks (#21).
+		defer utf8Input()()
+	} else {
 		full = append(full, "-T")
 	}
 	full = append(full, "orchestrator", "orchestrator")
-	return c.run(exec.CommandContext(c.ctx, "docker", append(full, args...)...), tty, in, out)
+	cmd := exec.CommandContext(c.ctx, "docker", append(full, args...)...)
+	if !tty && c.lease != nil {
+		// Out of the terminal's process group: Ctrl-C must not kill the docker client
+		// before the orchestrator has deleted the sandbox (the lease tells it to stop).
+		ownGroup(cmd)
+	}
+	return c.run(cmd, tty, in, out)
+}
+
+// orchTask runs an orchestrator command that owns task id (run, chat, preflight,
+// review) under a lease (results/.leases/<id>): `docker compose exec` neither forwards
+// signals nor ends the command when this process dies, so the orchestrator stops the
+// task (and frees its sandbox slot) when we write "stop" or stop renewing.
+func (c *cli) orchTask(id string, tty bool, args ...string) (int, error) {
+	every := envSeconds("AGENT_LEASE_INTERVAL", 5)
+	if every <= 0 {
+		every = 5 * time.Second
+	}
+	h, err := lease.Hold(lease.Path(c.results, id), every)
+	if err != nil {
+		fmt.Fprintf(c.stderr, "agent: warning: no lease for task %s (%v); closing this terminal will not stop it\n", id, err)
+		return c.orch(tty, nil, nil, args...)
+	}
+	c.lease = h
+	defer func() {
+		c.lease = nil
+		h.Release()
+	}()
+	return c.orch(tty, nil, nil, args...)
 }
 
 func (c *cli) orchExit(tty bool, in io.Reader, args ...string) error {
@@ -395,8 +432,10 @@ func (c *cli) orchExit(tty bool, in io.Reader, args ...string) error {
 	return exitCode(rc)
 }
 
-// run starts cmd and waits. Ctrl-C / SIGTERM reach the child too; we wait for it so
-// it can clean up (the orchestrator records the task and deletes its sandbox).
+// run starts cmd and waits. Under a lease the first Ctrl-C / SIGTERM / SIGHUP asks the
+// orchestrator to stop the task and we keep waiting while it records the status and
+// deletes the sandbox; a second one quits at once (the lease still stops the task).
+// Without a lease, or with a TTY, the signal reaches the child too.
 func (c *cli) run(cmd *exec.Cmd, tty bool, in io.Reader, out io.Writer) (int, error) {
 	cmd.Dir = c.root
 	switch {
@@ -428,6 +467,18 @@ func (c *cli) run(cmd *exec.Cmd, tty bool, in io.Reader, out io.Writer) (int, er
 			}
 			return 0, err
 		case s := <-c.sig:
+			if c.lease != nil {
+				c.lease.Stop(signalName(s))
+				if !tty {
+					if c.interrupted == nil {
+						c.interrupted = s
+						fmt.Fprintln(c.stderr, "\nagent: stopping the task and deleting its sandbox... (again to quit now)")
+						continue
+					}
+					_ = cmd.Process.Kill()
+					continue
+				}
+			}
 			forward(cmd.Process, s) // the terminal already sent SIGINT to the group; harmless twice
 			c.interrupted = s
 		}

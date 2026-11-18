@@ -63,7 +63,7 @@ services:
       dockerfile: orchestrator/Dockerfile
       args:
         OPENSHELL_VERSION: *osver
-    image: tqt-orchestrator:0.3.0
+    image: tqt-orchestrator:0.3.1
     restart: unless-stopped
     # tini as PID 1: forwards SIGTERM to the server (which then records interrupted
     # tasks and deletes their sandboxes) and reaps zombies of `exec`'d CLI runs.

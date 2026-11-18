@@ -80,6 +80,10 @@ type Config struct {
 	UploadTTL        time.Duration
 	ProgressPoll     time.Duration
 	ProgressBeat     time.Duration
+	// ClientLease: a task started by the agent CLI is interrupted when the CLI has not
+	// renewed results/.leases/<id> for this long (it died, or its terminal closed).
+	ClientLease time.Duration
+	LeasePoll   time.Duration
 
 	MaxUploadBytes int64
 	MaxParallel    int
@@ -138,6 +142,8 @@ func Load(getenv func(string) string) (*Config, error) {
 		UploadTTL:        time.Duration(num("UPLOAD_TTL_HOURS", 24) * float64(time.Hour)),
 		ProgressPoll:     secs("PROGRESS_POLL_SECONDS", 1),
 		ProgressBeat:     5 * time.Second,
+		ClientLease:      secs("CLIENT_LEASE_SECONDS", 60),
+		LeasePoll:        time.Second,
 
 		MaxUploadBytes: int64(num("MAX_UPLOAD_MB", 4096)) * 1024 * 1024,
 		MaxParallel:    max(1, int(num("MAX_PARALLEL_SANDBOXES", 2))),

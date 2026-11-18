@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/config"
+	"github.com/ToQuyThanh/tqt-safety-agent/internal/lease"
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/progress"
 	"github.com/ToQuyThanh/tqt-safety-agent/internal/status"
 )
@@ -98,12 +99,13 @@ func (s *Service) Reap(ctx context.Context) []string {
 	return reaped
 }
 
-// Sweep (serve startup) drops uploads, results/.incoming files and preflights no run
-// adopted, older than UploadTTL, and `stage` output no run/chat adopted.
+// Sweep (serve startup) drops uploads, results/.incoming files, preflights no run
+// adopted and CLI leases left behind (lease.Dir), older than UploadTTL, and `stage`
+// output no run/chat adopted.
 func (s *Service) Sweep(now time.Time) []string {
 	cutoff := now.Add(-s.Cfg.UploadTTL)
 	var removed []string
-	for _, d := range []string{"uploads", ".incoming", "preflight"} {
+	for _, d := range []string{"uploads", ".incoming", "preflight", lease.Dir} {
 		entries, _ := os.ReadDir(filepath.Join(s.Cfg.DataDir, d))
 		for _, e := range entries {
 			item := filepath.Join(s.Cfg.DataDir, d, e.Name())
