@@ -63,7 +63,7 @@ services:
       dockerfile: orchestrator/Dockerfile
       args:
         OPENSHELL_VERSION: *osver
-    image: tqt-orchestrator:0.2.0
+    image: tqt-orchestrator:0.3.0
     restart: unless-stopped
     # tini as PID 1: forwards SIGTERM to the server (which then records interrupted
     # tasks and deletes their sandboxes) and reaps zombies of `exec`'d CLI runs.
@@ -78,8 +78,8 @@ services:
       gateway:
         condition: service_started
     healthcheck:
-      test: ["CMD", "python", "-c",
-             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health', timeout=3)"]
+      # `orchestrator healthcheck` = GET http://127.0.0.1:3000/health
+      test: ["CMD", "orchestrator", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

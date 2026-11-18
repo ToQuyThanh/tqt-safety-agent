@@ -1,0 +1,20 @@
+# Focused linters (go-best-practices): the ones that catch real bugs, not style noise.
+version: "2"
+linters:
+  default: none
+  enable:
+    - bodyclose     # unclosed HTTP response bodies
+    - noctx         # HTTP requests / dials without a context
+    - staticcheck   # comprehensive static analysis
+    - govet
+    - ineffassign
+    - unused
+    - misspell      # comment/string typos
+    - errorlint     # %w and errors.As instead of == / type switches on wrapped errors
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [noctx, bodyclose]
+formatters:
+  enable:
+    - gofmt

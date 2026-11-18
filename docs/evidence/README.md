@@ -1,3 +1,5 @@
+> Ghi chú (2026-11-18): bằng chứng dưới đây ghi lại bản Python/bash/PowerShell trước khi viết lại bằng Go (#23). Test tương ứng nay nằm ở `internal/orchtest/` (Go) và `tests/test_sync.sh` (chạy với `bin/agent`).
+
 # Evidence
 
 Ảnh chụp output của các check trên nhánh `fix/session-stability`.

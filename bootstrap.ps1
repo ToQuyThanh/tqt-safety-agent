@@ -11,6 +11,7 @@ Set-Location -LiteralPath $PSScriptRoot
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
 $SupervisorImage = 'ghcr.io/nvidia/openshell/supervisor:0.1.8'
+$GoImage = 'golang:1.27.4-bookworm'
 
 function Say([string]$msg) { Write-Host ''; Write-Host "==> $msg" -ForegroundColor Cyan }
 function Fail([string]$msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
@@ -99,6 +100,20 @@ Invoke-Native docker @('pull', '-q', $SupervisorImage)
 Say 'Building images (orchestrator + sandbox)'
 Invoke-Native docker @('compose', '--profile', 'build', 'build')
 
+# The agent CLI (bin\agent.exe): a local Go toolchain when there is one, else the pinned
+# golang image (cross-compiled for Windows).
+Say 'Building the agent CLI (bin\agent.exe)'
+$goArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
+New-Item -ItemType Directory -Force -Path 'bin' | Out-Null
+if (Get-Command go -ErrorAction SilentlyContinue) {
+    $env:CGO_ENABLED = '0'
+    Invoke-Native go @('build', '-trimpath', '-o', 'bin\agent.exe', './cmd/agent')
+} else {
+    Invoke-Native docker @('run', '--rm', '-v', "${PSScriptRoot}:/src", '-w', '/src', '-e', 'HOME=/tmp',
+        '-e', 'GOCACHE=/src/.cache/go/build', '-e', 'GOMODCACHE=/src/.cache/go/mod', '-e', 'CGO_ENABLED=0',
+        '-e', 'GOOS=windows', '-e', "GOARCH=$goArch", $GoImage, 'go', 'build', '-trimpath', '-o', 'bin/agent.exe', './cmd/agent')
+}
+
 Say 'Starting gateway + orchestrator'
 Invoke-Native docker @('compose', 'up', '-d', 'gateway', 'orchestrator')
 
@@ -113,7 +128,7 @@ if (-not $ready) { Fail 'Gateway did not become ready. Check: docker compose log
 
 $defaultProvider = if ($envMap['DEFAULT_PROVIDER']) { $envMap['DEFAULT_PROVIDER'] } else { 'vertex' }
 Say "Registering LLM providers (default: $defaultProvider)"
-Invoke-Native docker @('compose', 'exec', '-T', 'orchestrator', 'python', '/app/orchestrator.py', 'setup')
+Invoke-Native docker @('compose', 'exec', '-T', 'orchestrator', 'orchestrator', 'setup')
 
 # ---------------------------------------------------------------- verify keys
 $models = 'gemini-4-hydrogen', 'gemini-4-argon', 'gemini-4-carbon'

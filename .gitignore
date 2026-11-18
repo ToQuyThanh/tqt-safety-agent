@@ -223,3 +223,5 @@ __marimo__/
 .env
 results/
 gateway/gateway.toml
+bin/
+.cache/
