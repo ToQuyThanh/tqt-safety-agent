@@ -103,6 +103,16 @@ cp .env.example .env        # điền GOOGLE_CLOUD_API_KEY (Vertex) và/hoặc G
 
 Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.env` rồi chạy lại `./bootstrap.sh`.
 Đổi key: sửa `.env` rồi chạy lại `./bootstrap.sh` (provider được cập nhật).
+Bootstrap cài luôn lệnh `agent` vào `PATH`, nên từ thư mục dự án nào cũng gọi được, không cần mở repo này. Đường dẫn tương đối tính từ thư mục hiện tại:
+```bash
+cd ~/code/myapp
+agent run "Chạy test và sửa lỗi" --workspace .
+agent chat --workspace . --policy python
+```
+- Linux/macOS: tạo symlink `~/.local/bin/agent` trỏ tới `./agent`, nên vẫn tự build lại sau `git pull`. Đổi thư mục bằng `AGENT_INSTALL_DIR=<dir>`, bỏ qua bước này bằng `AGENT_INSTALL=0`. Nếu đã có một lệnh `agent` khác (ví dụ CLI của Cursor), bootstrap không ghi đè mà báo lại; `AGENT_INSTALL_FORCE=1` thì thay symlink cũ. Nếu `~/.local/bin` chưa có trong `PATH`, bootstrap in dòng `export PATH=...` để bạn thêm vào `~/.bashrc` / `~/.zshrc`.
+- Windows: thêm `<repo>\bin` vào `PATH` của user (không cần quyền admin). Mở terminal mới rồi gõ `agent ...` như trên.
+- Không dùng bootstrap: `ln -s <repo>/agent ~/.local/bin/agent`, hoặc đặt `AGENT_ROOT=<repo>` cho một bản copy của binary.
+
 Sau khi `git pull`: chạy lại bootstrap để build lại image orchestrator (hoặc chỉ `docker compose up -d --build orchestrator`). `./agent` tự build lại `bin/agent` khi mã nguồn mới hơn; `agent.bat` thì in cảnh báo và cần chạy lại `bootstrap.bat`.
 Không cần cài Go: CLI và orchestrator được build trong image `golang:1.27.4-bookworm`. Nếu máy có sẵn Go thì `scripts/build-agent.sh` dùng luôn Go trên máy.
 

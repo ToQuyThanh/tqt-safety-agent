@@ -185,6 +185,29 @@ if ($envMap['DEEPSEEK_API_KEY']) {
     Write-Host '  (no DEEPSEEK_API_KEY: the scout subagent falls back to the task model)'
 }
 
-Say 'Done. Try:'
-Write-Host '  .\agent.bat run "Create hello.py that prints hi, then run it"'
+# The `agent` command on PATH: <repo>\bin (bin\agent.exe finds the repo next to itself),
+# so it runs from any folder and relative --workspace / --input paths are the current
+# folder's. User PATH only (no admin); AGENT_INSTALL=0 skips.
+$cmd = '.\agent.bat'
+if ($env:AGENT_INSTALL -ne '0') {
+    $binDir = Join-Path $PSScriptRoot 'bin'
+    Say "Installing the agent command ($binDir on your user PATH)"
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = @($userPath -split ';' | Where-Object { $_ })
+    if ($parts -notcontains $binDir) {
+        [Environment]::SetEnvironmentVariable('Path', (($parts + $binDir) -join ';'), 'User')
+        Write-Host "  added $binDir to the user PATH (new terminals see it)"
+    } else {
+        Write-Host "  $binDir is already on the user PATH"
+    }
+    if (($env:Path -split ';') -notcontains $binDir) { $env:Path = "$env:Path;$binDir" }
+    $other = Get-Command agent -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -and -not $_.Source.StartsWith($binDir) } | Select-Object -First 1
+    if ($other) { Write-Host "  warning: another 'agent' is on PATH ($($other.Source)); it may win over agent.exe" -ForegroundColor Yellow }
+    else { $cmd = 'agent' }
+}
+
+Say 'Done. From any project folder (open a new terminal first), try:'
+Write-Host "  $cmd run `"Create hello.py that prints hi, then run it`""
+Write-Host "  cd C:\code\myapp; $cmd run `"Run the tests and fix failures`" --workspace ."
+
 Write-Host "  or the HTTP API on http://127.0.0.1:$(if ($envMap['API_PORT']) { $envMap['API_PORT'] } else { '3000' })  (see docs/files.md)"

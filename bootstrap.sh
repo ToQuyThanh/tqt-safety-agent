@@ -109,4 +109,37 @@ else
   echo "  (no DEEPSEEK_API_KEY: the scout subagent falls back to the task model)"
 fi
 
-say "Done. Try:  ./agent run \"Create hello.py that prints hi, then run it\""
+# The `agent` command on PATH: a symlink to the ./agent launcher, so it runs from any
+# directory (relative --workspace / --input paths are the current dir's) and still
+# rebuilds itself after a git pull. AGENT_INSTALL_DIR picks the dir, AGENT_INSTALL=0 skips.
+cmd=./agent
+if [ "${AGENT_INSTALL:-1}" != 0 ]; then
+  bindir=${AGENT_INSTALL_DIR:-$HOME/.local/bin}
+  target=$bindir/agent
+  say "Installing the agent command ($target)"
+  mkdir -p "$bindir"
+  if [ -e "$target" ] && [ ! -L "$target" ]; then
+    echo "  $target exists and is not our symlink: left alone (use ./agent, or AGENT_INSTALL_DIR=<dir>)"
+  elif [ -L "$target" ] && [ "$(readlink "$target")" != "$PWD/agent" ] && [ "${AGENT_INSTALL_FORCE:-0}" != 1 ]; then
+    echo "  $target already links to $(readlink "$target"): left alone (AGENT_INSTALL_FORCE=1 replaces it)"
+  else
+    ln -sfn "$PWD/agent" "$target"
+    echo "  $target -> $PWD/agent"
+    cmd=agent
+    case ":$PATH:" in
+      *":$bindir:"*)
+        found=$(command -v agent || true)
+        if [ -n "$found" ] && [ "$found" != "$target" ]; then
+          echo "  warning: 'agent' on PATH is $found, not $target; put $bindir earlier in PATH"
+          cmd=$target
+        fi ;;
+      *) echo "  $bindir is not on PATH; add to your shell profile (~/.bashrc, ~/.zshrc):"
+         echo "    export PATH=\"$bindir:\$PATH\""
+         cmd=$target ;;
+    esac
+  fi
+fi
+
+say "Done. From any project folder, try:"
+echo "  $cmd run \"Create hello.py that prints hi, then run it\""
+echo "  cd ~/code/myapp && $cmd run \"Run the tests and fix failures\" --workspace ."

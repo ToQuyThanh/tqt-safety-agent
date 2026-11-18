@@ -186,10 +186,18 @@ func warnIfStale(root string, out io.Writer) {
 	}
 }
 
+// needsRoot: commands that talk to the orchestrator or read results/ need the checkout.
+var needsRoot = map[string]bool{"status": true, "logs": true, "review": true, "artifacts": true,
+	"config": true, "shell": true, "run": true, "chat": true}
+
 func (c *cli) dispatch(args []string) error {
 	cmd := ""
 	if len(args) > 0 {
 		cmd, args = args[0], args[1:]
+	}
+	if needsRoot[cmd] && !lexists(filepath.Join(c.root, "docker-compose.yml")) && !isDir(c.results) {
+		return usageError(fmt.Sprintf("cannot find the tqt-safety-agent checkout (no docker-compose.yml in %s); "+
+			"run its bootstrap (installs the agent command), or set AGENT_ROOT to the repo folder", c.root))
 	}
 	switch cmd {
 	case "status":
