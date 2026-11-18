@@ -1,7 +1,13 @@
 #!/bin/sh
 # Launcher for the agent CLI (Go: cmd/agent). Rebuilds bin/agent when the sources are
-# newer (after a git pull), then runs it. Usage: ./agent help
-d=$(cd "$(dirname "$0")" && pwd)
+# newer (after a git pull), then runs it. Works through a symlink (bootstrap installs
+# one as ~/.local/bin/agent), so `agent ...` runs from any directory. Usage: agent help
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac
+done
+d=$(cd "$(dirname "$self")" && pwd)
 if [ ! -x "$d/bin/agent" ] || [ -n "$(find "$d/cmd" "$d/internal" "$d/go.mod" "$d/go.sum" -newer "$d/bin/agent" 2>/dev/null | head -n 1)" ]; then
   "$d/scripts/build-agent.sh" || { echo "agent: building bin/agent failed" >&2; exit 2; }
 fi
