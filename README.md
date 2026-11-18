@@ -75,12 +75,12 @@ tqt-safety-agent/
 ├── docker-compose.yml
 ├── .env.example                 # GOOGLE_CLOUD_API_KEY / GEMINI_API_KEY, provider + model mặc định, port
 ├── bootstrap.sh / bootstrap.bat # setup 1 lần (idempotent): build image + CLI, đăng ký provider
-├── agent / agent.bat            # launcher của CLI Go bin/agent (bin\agent.exe)
+├── agent / agent.bat            # launcher trong repo của CLI Go bin/tqt-agent (bin\tqt-agent.exe)
 ├── go.mod, go.sum               # module Go (go 1.27.4), dependency đã pin
 ├── cmd/orchestrator, cmd/agent  # main.go của hai binary
 ├── internal/                    # mã Go: config, task, workspace, openshell, status, progress,
 │                                #   preflight, server (HTTP API), orchcli, client (CLI agent)
-├── scripts/build-agent.sh       # build bin/agent (Go trên máy, hoặc image golang đã pin)
+├── scripts/build-agent.sh       # build bin/tqt-agent (Go trên máy, hoặc image golang đã pin)
 ├── gateway/gateway.toml.tmpl    # config gateway (render ra gateway.toml)
 ├── orchestrator/Dockerfile      # image orchestrator: build Go, chạy trên debian slim
 ├── sandbox-image/               # node 22 + pi + git/python3/pip/ripgrep/jq/make
@@ -103,17 +103,17 @@ cp .env.example .env        # điền GOOGLE_CLOUD_API_KEY (Vertex) và/hoặc G
 
 Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.env` rồi chạy lại `./bootstrap.sh`.
 Đổi key: sửa `.env` rồi chạy lại `./bootstrap.sh` (provider được cập nhật).
-Bootstrap cài luôn lệnh `agent` vào `PATH`, nên từ thư mục dự án nào cũng gọi được, không cần mở repo này. Đường dẫn tương đối tính từ thư mục hiện tại:
+Bootstrap cài luôn lệnh **`tqt-agent`** vào `PATH` (đặt tên riêng để không trùng với các CLI `agent` khác, ví dụ của Cursor), nên từ thư mục dự án nào cũng gọi được, không cần mở repo này. `tqt-agent` có đúng các lệnh và cờ của `./agent`. Đường dẫn tương đối tính từ thư mục hiện tại:
 ```bash
 cd ~/code/myapp
-agent run "Chạy test và sửa lỗi" --workspace .
-agent chat --workspace . --policy python
+tqt-agent run "Chạy test và sửa lỗi" --workspace .
+tqt-agent chat --workspace . --policy python
 ```
-- Linux/macOS: tạo symlink `~/.local/bin/agent` trỏ tới `./agent`, nên vẫn tự build lại sau `git pull`. Đổi thư mục bằng `AGENT_INSTALL_DIR=<dir>`, bỏ qua bước này bằng `AGENT_INSTALL=0`. Nếu đã có một lệnh `agent` khác (ví dụ CLI của Cursor), bootstrap không ghi đè mà báo lại; `AGENT_INSTALL_FORCE=1` thì thay symlink cũ. Nếu `~/.local/bin` chưa có trong `PATH`, bootstrap in dòng `export PATH=...` để bạn thêm vào `~/.bashrc` / `~/.zshrc`.
-- Windows: thêm `<repo>\bin` vào `PATH` của user (không cần quyền admin). Mở terminal mới rồi gõ `agent ...` như trên.
-- Không dùng bootstrap: `ln -s <repo>/agent ~/.local/bin/agent`, hoặc đặt `AGENT_ROOT=<repo>` cho một bản copy của binary.
+- Linux/macOS: tạo symlink `~/.local/bin/tqt-agent` trỏ tới `./agent`, nên vẫn tự build lại sau `git pull`; link `~/.local/bin/agent` do bootstrap cũ tạo sẽ được gỡ. Đổi thư mục bằng `AGENT_INSTALL_DIR=<dir>`, bỏ qua bước này bằng `AGENT_INSTALL=0`. Nếu đã có file `tqt-agent` khác ở đó, bootstrap không ghi đè mà báo lại; `AGENT_INSTALL_FORCE=1` thì thay symlink cũ. Nếu `~/.local/bin` chưa có trong `PATH`, bootstrap in dòng `export PATH=...` để bạn thêm vào `~/.bashrc` / `~/.zshrc`.
+- Windows: thêm `<repo>\bin` vào `PATH` của user (không cần quyền admin). Mở terminal mới rồi gõ `tqt-agent ...` như trên. `bin\agent.exe` của bản cũ bị xoá để không trùng.
+- Không dùng bootstrap: `ln -s <repo>/agent ~/.local/bin/tqt-agent`, hoặc đặt `AGENT_ROOT=<repo>` cho một bản copy của binary.
 
-Sau khi `git pull`: chạy lại bootstrap để build lại image orchestrator (hoặc chỉ `docker compose up -d --build orchestrator`). `./agent` tự build lại `bin/agent` khi mã nguồn mới hơn; `agent.bat` thì in cảnh báo và cần chạy lại `bootstrap.bat`.
+Sau khi `git pull`: chạy lại bootstrap để build lại image orchestrator (hoặc chỉ `docker compose up -d --build orchestrator`). `./agent` và `tqt-agent` tự build lại `bin/tqt-agent` khi mã nguồn mới hơn; `agent.bat` thì in cảnh báo và cần chạy lại `bootstrap.bat`.
 Không cần cài Go: CLI và orchestrator được build trong image `golang:1.27.4-bookworm`. Nếu máy có sẵn Go thì `scripts/build-agent.sh` dùng luôn Go trên máy.
 
 ### Docker Desktop
@@ -130,7 +130,7 @@ Không cần cài Go: CLI và orchestrator được build trong image `golang:1.
   .\agent.bat run "Tóm tắt" --input .\report.pdf --input .\data.csv
   .\agent.bat config; .\agent.bat status <task-id>
   ```
-  `agent.bat` gọi `bin\agent.exe`, chính là CLI Go của `./agent` build cho Windows (bootstrap tự build). Hai bên có cùng lệnh, cùng cờ và cùng hành vi: một mã nguồn cho mọi nền tảng, không còn bản PowerShell riêng. CLI tự đóng gói file đầu vào (không cần `tar.exe`), đặt console sang UTF-8 (nên tiếng Việt và câu trả lời preflight đi đúng, xem #21), bật màu ANSI khi console hỗ trợ, và chạy live sync của `chat --workspace` ngay trong tiến trình (log: `results\tasks\<id>\live-sync.log`).
+  `agent.bat` gọi `bin\tqt-agent.exe`, chính là CLI Go của `./agent` build cho Windows (bootstrap tự build). Hai bên có cùng lệnh, cùng cờ và cùng hành vi: một mã nguồn cho mọi nền tảng, không còn bản PowerShell riêng. CLI tự đóng gói file đầu vào (không cần `tar.exe`), đặt console sang UTF-8 (nên tiếng Việt và câu trả lời preflight đi đúng, xem #21), bật màu ANSI khi console hỗ trợ, và chạy live sync của `chat --workspace` ngay trong tiến trình (log: `results\tasks\<id>\live-sync.log`).
   Bootstrap tự chuẩn hoá `.env` (bỏ BOM, đổi CRLF thành LF) nếu bạn sửa file bằng Notepad. `.gitattributes` giữ đúng kiểu xuống dòng cho các file khi clone trên Windows.
 - **Windows (WSL2):** cũng có thể chạy `./bootstrap.sh` và `./agent` trong shell WSL2. Khi đó bật *Settings → Resources → WSL integration* cho distro và clone repo vào `~/` của WSL.
 - `DOCKER_GID` và `GATEWAY_UID` do bootstrap **tự xác định**: nó đọc quyền của `docker.sock` từ bên trong một container, vì trên Docker Desktop socket nằm trong VM chứ không phải trên host. Nếu socket không cho group ghi, gateway sẽ chạy bằng root trong container của nó.

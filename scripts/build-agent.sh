@@ -1,11 +1,11 @@
 #!/bin/sh
-# Builds the agent CLI: bin/agent (bin/agent.exe with GOOS=windows) from cmd/agent.
+# Builds the agent CLI: bin/tqt-agent (bin/tqt-agent.exe with GOOS=windows) from cmd/agent.
 # Uses a local Go toolchain when there is one, else the pinned golang image.
 set -eu
 cd "$(dirname "$0")/.."
 GO_IMAGE=golang:1.27.4-bookworm
-out=bin/agent
-[ "${GOOS:-}" = windows ] && out=bin/agent.exe
+out=bin/tqt-agent
+[ "${GOOS:-}" = windows ] && out=bin/tqt-agent.exe
 mkdir -p bin
 if command -v go >/dev/null 2>&1; then
   CGO_ENABLED=0 go build -trimpath -o "$out" ./cmd/agent

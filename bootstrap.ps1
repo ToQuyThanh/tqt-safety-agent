@@ -100,19 +100,21 @@ Invoke-Native docker @('pull', '-q', $SupervisorImage)
 Say 'Building images (orchestrator + sandbox)'
 Invoke-Native docker @('compose', '--profile', 'build', 'build')
 
-# The agent CLI (bin\agent.exe): a local Go toolchain when there is one, else the pinned
+# The agent CLI (bin\tqt-agent.exe): a local Go toolchain when there is one, else the pinned
 # golang image (cross-compiled for Windows).
-Say 'Building the agent CLI (bin\agent.exe)'
+Say 'Building the agent CLI (bin\tqt-agent.exe)'
 $goArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
 New-Item -ItemType Directory -Force -Path 'bin' | Out-Null
 if (Get-Command go -ErrorAction SilentlyContinue) {
     $env:CGO_ENABLED = '0'
-    Invoke-Native go @('build', '-trimpath', '-o', 'bin\agent.exe', './cmd/agent')
+    Invoke-Native go @('build', '-trimpath', '-o', 'bin\tqt-agent.exe', './cmd/agent')
 } else {
     Invoke-Native docker @('run', '--rm', '-v', "${PSScriptRoot}:/src", '-w', '/src', '-e', 'HOME=/tmp',
         '-e', 'GOCACHE=/src/.cache/go/build', '-e', 'GOMODCACHE=/src/.cache/go/mod', '-e', 'CGO_ENABLED=0',
-        '-e', 'GOOS=windows', '-e', "GOARCH=$goArch", $GoImage, 'go', 'build', '-trimpath', '-o', 'bin/agent.exe', './cmd/agent')
+        '-e', 'GOOS=windows', '-e', "GOARCH=$goArch", $GoImage, 'go', 'build', '-trimpath', '-o', 'bin/tqt-agent.exe', './cmd/agent')
 }
+# Earlier bootstraps built bin\agent.exe: on PATH it would clash with other `agent` CLIs.
+Remove-Item -LiteralPath (Join-Path $PSScriptRoot 'bin\agent.exe') -Force -ErrorAction SilentlyContinue
 
 Say 'Starting gateway + orchestrator'
 Invoke-Native docker @('compose', 'up', '-d', 'gateway', 'orchestrator')
@@ -185,13 +187,14 @@ if ($envMap['DEEPSEEK_API_KEY']) {
     Write-Host '  (no DEEPSEEK_API_KEY: the scout subagent falls back to the task model)'
 }
 
-# The `agent` command on PATH: <repo>\bin (bin\agent.exe finds the repo next to itself),
+# The `tqt-agent` command on PATH (never clashes with other `agent` CLIs): <repo>\bin
+# (bin\tqt-agent.exe finds the repo next to itself),
 # so it runs from any folder and relative --workspace / --input paths are the current
 # folder's. User PATH only (no admin); AGENT_INSTALL=0 skips.
 $cmd = '.\agent.bat'
 if ($env:AGENT_INSTALL -ne '0') {
     $binDir = Join-Path $PSScriptRoot 'bin'
-    Say "Installing the agent command ($binDir on your user PATH)"
+    Say "Installing the tqt-agent command ($binDir on your user PATH)"
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $parts = @($userPath -split ';' | Where-Object { $_ })
     if ($parts -notcontains $binDir) {
@@ -201,9 +204,9 @@ if ($env:AGENT_INSTALL -ne '0') {
         Write-Host "  $binDir is already on the user PATH"
     }
     if (($env:Path -split ';') -notcontains $binDir) { $env:Path = "$env:Path;$binDir" }
-    $other = Get-Command agent -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -and -not $_.Source.StartsWith($binDir) } | Select-Object -First 1
-    if ($other) { Write-Host "  warning: another 'agent' is on PATH ($($other.Source)); it may win over agent.exe" -ForegroundColor Yellow }
-    else { $cmd = 'agent' }
+    $other = Get-Command tqt-agent -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -and -not $_.Source.StartsWith($binDir) } | Select-Object -First 1
+    if ($other) { Write-Host "  warning: another 'tqt-agent' is on PATH ($($other.Source)); it may win over bin\tqt-agent.exe" -ForegroundColor Yellow }
+    else { $cmd = 'tqt-agent' }
 }
 
 Say 'Done. From any project folder (open a new terminal first), try:'

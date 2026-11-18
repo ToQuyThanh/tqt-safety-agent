@@ -35,8 +35,8 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 | `providers/` | Provider profile OpenShell (Vertex, AI Studio, DeepSeek) |
 | `gateway/` | Template config gateway (`gateway.toml.tmpl`, render bởi bootstrap) |
 | `bootstrap.sh` | Setup idempotent: build, khởi động, đăng ký provider, xác minh model ID |
-| `agent`, `agent.bat` | Launcher mỏng gọi `bin/agent` (`bin\agent.exe`). `./agent` tự build lại khi mã nguồn mới hơn binary |
-| `scripts/build-agent.sh` | Build `bin/agent`: dùng Go trên máy nếu có, nếu không thì dùng image `golang` đã pin |
+| `agent`, `agent.bat` | Launcher mỏng trong repo, gọi `bin/tqt-agent` (`bin\tqt-agent.exe`). `./agent` tự build lại khi mã nguồn mới hơn binary. Bootstrap cài lệnh `tqt-agent` vào `PATH` |
+| `scripts/build-agent.sh` | Build `bin/tqt-agent`: dùng Go trên máy nếu có, nếu không thì dùng image `golang` đã pin |
 
 ## Model
 

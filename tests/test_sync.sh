@@ -10,7 +10,7 @@
 # compare. Alternate copies are run from a temp dir whose results/ is the fake tree.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-AGENT=${AGENT:-$ROOT/bin/agent}
+AGENT=${AGENT:-$ROOT/bin/tqt-agent}
 ID=0123456789ab
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/test_sync.XXXXXX")
 trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT

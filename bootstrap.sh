@@ -48,7 +48,7 @@ docker pull -q ghcr.io/nvidia/openshell/supervisor:0.1.8
 say "Building images (orchestrator + sandbox)"
 docker compose --profile build build
 
-say "Building the agent CLI (bin/agent)"
+say "Building the agent CLI (bin/tqt-agent)"
 ./scripts/build-agent.sh
 
 say "Starting gateway + orchestrator"
@@ -109,15 +109,20 @@ else
   echo "  (no DEEPSEEK_API_KEY: the scout subagent falls back to the task model)"
 fi
 
-# The `agent` command on PATH: a symlink to the ./agent launcher, so it runs from any
+# The `tqt-agent` command on PATH (named so it never clashes with other `agent` CLIs): a
+# symlink to the ./agent launcher, so it runs from any
 # directory (relative --workspace / --input paths are the current dir's) and still
 # rebuilds itself after a git pull. AGENT_INSTALL_DIR picks the dir, AGENT_INSTALL=0 skips.
 cmd=./agent
 if [ "${AGENT_INSTALL:-1}" != 0 ]; then
   bindir=${AGENT_INSTALL_DIR:-$HOME/.local/bin}
-  target=$bindir/agent
-  say "Installing the agent command ($target)"
+  target=$bindir/tqt-agent
+  say "Installing the tqt-agent command ($target)"
   mkdir -p "$bindir"
+  # Earlier bootstraps installed it as `agent`: drop that link if it is ours.
+  if [ -L "$bindir/agent" ] && [ "$(readlink "$bindir/agent")" = "$PWD/agent" ]; then
+    rm -f "$bindir/agent" && echo "  removed the old $bindir/agent link (the command is tqt-agent now)"
+  fi
   if [ -e "$target" ] && [ ! -L "$target" ]; then
     echo "  $target exists and is not our symlink: left alone (use ./agent, or AGENT_INSTALL_DIR=<dir>)"
   elif [ -L "$target" ] && [ "$(readlink "$target")" != "$PWD/agent" ] && [ "${AGENT_INSTALL_FORCE:-0}" != 1 ]; then
@@ -125,12 +130,12 @@ if [ "${AGENT_INSTALL:-1}" != 0 ]; then
   else
     ln -sfn "$PWD/agent" "$target"
     echo "  $target -> $PWD/agent"
-    cmd=agent
+    cmd=tqt-agent
     case ":$PATH:" in
       *":$bindir:"*)
-        found=$(command -v agent || true)
+        found=$(command -v tqt-agent || true)
         if [ -n "$found" ] && [ "$found" != "$target" ]; then
-          echo "  warning: 'agent' on PATH is $found, not $target; put $bindir earlier in PATH"
+          echo "  warning: 'tqt-agent' on PATH is $found, not $target; put $bindir earlier in PATH"
           cmd=$target
         fi ;;
       *) echo "  $bindir is not on PATH; add to your shell profile (~/.bashrc, ~/.zshrc):"
