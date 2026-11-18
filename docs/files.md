@@ -99,7 +99,7 @@ Pi kết thúc thật sự ở event `agent_settled`; `agent_end` chỉ đóng m
 Theo dõi một task đang chạy từ terminal khác: `./agent status <id> --follow` (in tiến độ tới khi xong,
 rồi `status: <state>`). `./agent status <id>` không có `--follow` vẫn in nguyên `status.json`.
 `AGENT_PROGRESS=0` tắt dòng tiến độ của `run`; `AGENT_PROGRESS_INTERVAL` (giây, mặc định 1) và
-`AGENT_PROGRESS_HEARTBEAT` (mặc định 30) chỉnh tần suất. `agent.ps1` có cùng hành vi.
+`AGENT_PROGRESS_HEARTBEAT` (mặc định 30) chỉnh tần suất. `agent.bat` có cùng hành vi (cùng một CLI Go).
 
 ### Đồng bộ ngược về `--workspace`
 

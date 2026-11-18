@@ -18,7 +18,7 @@ docker compose (máy Linux có Docker Engine >= 28)
 │                  - provider "vertex": giữ GOOGLE_CLOUD_API_KEY thật (mặc định)
 │                  - provider "gemini": giữ GEMINI_API_KEY thật (AI Studio, tuỳ chọn)
 │                  - cấp sandbox, áp policy, proxy egress
-├── orchestrator   Python stdlib: HTTP API :3000 + CLI, gọi openshell CLI
+├── orchestrator   binary Go: HTTP API :3000 + CLI, gọi openshell CLI
 └── ./results      kết quả từng task (bind mount, thuộc user của bạn)
        │
        └── sandbox (gateway tạo động qua Docker, 1 task = 1 sandbox, xoá sau khi xong)
@@ -33,7 +33,7 @@ docker compose (máy Linux có Docker Engine >= 28)
 1. Chọn `profile` (harness), `policy`, `provider` và `model`. Thứ tự ưu tiên: tham số của request, rồi `profile.json`, rồi `.env`.
 2. Stage đầu vào vào `results/tasks/<id>/input/` (bản gốc, làm base để so sánh): file upload, `--workspace`, `--input`, hoặc `--repo` (orchestrator tự clone). Với CLI, wrapper stream tar thẳng vào `input/` (`orchestrator stage`), không còn bước trung gian `results/.incoming/<id>.tar` hay `uploads/`.
 3. `openshell sandbox create --from tqt-sandbox:0.2.0 --policy policies/<policy>.yaml --provider <của task> [--provider <provider khác có key>] --detach`. Provider phụ dành cho subagent, ví dụ scout dùng DeepSeek.
-4. Đẩy harness đã gộp (`_shared` + `<profile>`) vào `/sandbox/.pi/agent`, và workspace vào `/sandbox/work` (`tar | gzip` chia khúc 3 MiB qua `sandbox exec`, nên không bị giới hạn 4 MiB). Nếu workspace chưa có `.git`, orchestrator tạo một git repo trong sandbox với commit đầu "workspace snapshot (before task)" để agent dùng `git status` / `git diff`. `.git` này không bao giờ được kéo về.
+4. Đẩy harness đã gộp (`_shared` + `<profile>`) vào `/sandbox/.pi/agent`, và workspace vào `/sandbox/work` (tar.gz chia khúc 3 MiB qua `sandbox exec`, nên không bị giới hạn 4 MiB). Nếu workspace chưa có `.git`, orchestrator tạo một git repo trong sandbox với commit đầu "workspace snapshot (before task)" để agent dùng `git status` / `git diff`. `.git` này không bao giờ được kéo về.
 5. `pi --mode json --session-dir … --model <model> "<prompt>"`. Event lưu vào `events.jsonl`; agent có thể giao việc cho subagent (xem [docs/subagents.md](docs/subagents.md)).
 6. Mirror `/sandbox/work` về `work/` theo kiểu tăng dần (chỉ kéo file đổi; file không đổi dùng chung hard link với `input/`), `/sandbox/artifacts` về `artifacts/`, session về `session/`, ghi `changes.txt` + `changes.patch`, rồi xoá sandbox. Wrapper đồng bộ thay đổi ngược về `--workspace` (merge 3 chiều). `./agent review <id>` kiểm tra lại kết quả trong một sandbox mới.
 
@@ -74,10 +74,15 @@ Nếu provider được chọn không có key, task bị từ chối ngay với 
 tqt-safety-agent/
 ├── docker-compose.yml
 ├── .env.example                 # GOOGLE_CLOUD_API_KEY / GEMINI_API_KEY, provider + model mặc định, port
-├── bootstrap.sh                 # setup 1 lần (idempotent)
-├── agent                        # CLI wrapper
+├── bootstrap.sh / bootstrap.bat # setup 1 lần (idempotent): build image + CLI, đăng ký provider
+├── agent / agent.bat            # launcher của CLI Go bin/agent (bin\agent.exe)
+├── go.mod, go.sum               # module Go (go 1.27.4), dependency đã pin
+├── cmd/orchestrator, cmd/agent  # main.go của hai binary
+├── internal/                    # mã Go: config, task, workspace, openshell, status, progress,
+│                                #   preflight, server (HTTP API), orchcli, client (CLI agent)
+├── scripts/build-agent.sh       # build bin/agent (Go trên máy, hoặc image golang đã pin)
 ├── gateway/gateway.toml.tmpl    # config gateway (render ra gateway.toml)
-├── orchestrator/                # HTTP API + CLI (Python stdlib)
+├── orchestrator/Dockerfile      # image orchestrator: build Go, chạy trên debian slim
 ├── sandbox-image/               # node 22 + pi + git/python3/pip/ripgrep/jq/make
 ├── policies/                    # 6 template: offline, node, python, git-readonly, full-dev, web-research
 ├── harness/                     # cấu hình pi: _shared/ (+ subagent, agents/) + profile (default, security-review, review)
@@ -98,6 +103,8 @@ cp .env.example .env        # điền GOOGLE_CLOUD_API_KEY (Vertex) và/hoặc G
 
 Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.env` rồi chạy lại `./bootstrap.sh`.
 Đổi key: sửa `.env` rồi chạy lại `./bootstrap.sh` (provider được cập nhật).
+Sau khi `git pull`: chạy lại bootstrap để build lại image orchestrator (hoặc chỉ `docker compose up -d --build orchestrator`). `./agent` tự build lại `bin/agent` khi mã nguồn mới hơn; `agent.bat` thì in cảnh báo và cần chạy lại `bootstrap.bat`.
+Không cần cài Go: CLI và orchestrator được build trong image `golang:1.27.4-bookworm`. Nếu máy có sẵn Go thì `scripts/build-agent.sh` dùng luôn Go trên máy.
 
 ### Docker Desktop
 
@@ -113,7 +120,7 @@ Nếu cổng 8080/3000 bị chiếm, đổi `GATEWAY_PORT` / `API_PORT` trong `.
   .\agent.bat run "Tóm tắt" --input .\report.pdf --input .\data.csv
   .\agent.bat config; .\agent.bat status <task-id>
   ```
-  `agent.bat`/`agent.ps1` có cùng các lệnh và cờ với `./agent`. File đầu vào được đóng gói bằng `tar.exe` (có sẵn từ Windows 10) vào một file tạm trong `%TEMP%` (ngoài `results\`), rồi nạp vào `orchestrator stage` bằng redirect `<` của `cmd.exe` thay vì pipe PowerShell (PowerShell 5.1 làm hỏng dữ liệu nhị phân khi pipe giữa hai lệnh native); file tạm bị xoá ngay sau khi stage. `chat --workspace` đồng bộ live qua một tiến trình PowerShell ẩn (log: `results\tasks\<id>\live-sync.log`). Nếu prompt có dấu `"`, hãy chạy `.\agent.ps1` trực tiếp trong PowerShell thay vì qua `.bat`.
+  `agent.bat` gọi `bin\agent.exe`, chính là CLI Go của `./agent` build cho Windows (bootstrap tự build). Hai bên có cùng lệnh, cùng cờ và cùng hành vi: một mã nguồn cho mọi nền tảng, không còn bản PowerShell riêng. CLI tự đóng gói file đầu vào (không cần `tar.exe`), đặt console sang UTF-8 (nên tiếng Việt và câu trả lời preflight đi đúng, xem #21), bật màu ANSI khi console hỗ trợ, và chạy live sync của `chat --workspace` ngay trong tiến trình (log: `results\tasks\<id>\live-sync.log`).
   Bootstrap tự chuẩn hoá `.env` (bỏ BOM, đổi CRLF thành LF) nếu bạn sửa file bằng Notepad. `.gitattributes` giữ đúng kiểu xuống dòng cho các file khi clone trên Windows.
 - **Windows (WSL2):** cũng có thể chạy `./bootstrap.sh` và `./agent` trong shell WSL2. Khi đó bật *Settings → Resources → WSL integration* cho distro và clone repo vào `~/` của WSL.
 - `DOCKER_GID` và `GATEWAY_UID` do bootstrap **tự xác định**: nó đọc quyền của `docker.sock` từ bên trong một container, vì trên Docker Desktop socket nằm trong VM chứ không phải trên host. Nếu socket không cho group ghi, gateway sẽ chạy bằng root trong container của nó.

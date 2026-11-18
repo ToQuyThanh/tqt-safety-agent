@@ -1,14 +1,11 @@
 @echo off
-rem Windows entry point for agent.ps1 (no execution policy change needed).
-rem Usage: agent.bat run "<prompt>" [--workspace DIR] [--input PATH] [--profile P] [--policy P] [--model M]
-rem        agent.bat status|logs <task-id>    agent.bat config    agent.bat shell
+rem Windows entry point for the agent CLI (bin\agent.exe, built by bootstrap.bat).
+rem Usage: agent.bat help
 setlocal
-cd /d "%~dp0"
-
-where pwsh >nul 2>nul
-if %ERRORLEVEL%==0 (
-    pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0agent.ps1" %*
-) else (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0agent.ps1" %*
+if not exist "%~dp0bin\agent.exe" (
+    echo agent: %~dp0bin\agent.exe is missing; run bootstrap.bat first 1>&2
+    exit /b 2
 )
+set "AGENT_ROOT=%~dp0."
+"%~dp0bin\agent.exe" %*
 exit /b %ERRORLEVEL%

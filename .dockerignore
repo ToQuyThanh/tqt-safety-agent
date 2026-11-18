@@ -1,0 +1,8 @@
+# Build context: only go.mod, go.sum, cmd/ and internal/ are copied into an image.
+# Never send secrets, results or local builds to the Docker daemon.
+.env
+.git
+results/
+bin/
+**/node_modules
+.cache/

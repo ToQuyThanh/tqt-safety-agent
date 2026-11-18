@@ -25,7 +25,9 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 
 | Thư mục | Nội dung |
 |---|---|
-| `orchestrator/` | Service điều khiển: tạo/huỷ sandbox, chạy `pi --mode json`, lưu kết quả vào `results/` |
+| `cmd/orchestrator/`, `cmd/agent/` | `main.go` dạng stub của hai binary Go: orchestrator (chạy trong container) và CLI `agent` (chạy trên máy host: Linux, macOS, Windows) |
+| `internal/` | Toàn bộ mã Go, mỗi package một trách nhiệm: `config` (env, bảng provider, profile/policy), `task` (vòng đời task, slot, dọn dẹp), `workspace` (pull, changes, live sync phía orchestrator), `openshell`, `status`, `progress`, `preflight`, `server` (HTTP API), `orchcli`, `client` (CLI `agent`: stage, 3-way sync, live sync, progress) |
+| `orchestrator/` | `Dockerfile` của image orchestrator (multi-stage: build Go rồi chép binary sang image runtime) |
 | `sandbox-image/` | Dockerfile của sandbox: base + pi + toolchain |
 | `policies/` | Policy OpenShell (YAML), mỗi file một template. Mặc định `offline` (chỉ Gemini) |
 | `harness/` | Cấu hình pi: `_shared/` (settings, models, context, skills, extensions) + overlay theo profile |
@@ -33,15 +35,16 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 | `providers/` | Provider profile OpenShell (Vertex, AI Studio, DeepSeek) |
 | `gateway/` | Template config gateway (`gateway.toml.tmpl`, render bởi bootstrap) |
 | `bootstrap.sh` | Setup idempotent: build, khởi động, đăng ký provider, xác minh model ID |
-| `agent` | CLI wrapper gọi orchestrator |
+| `agent`, `agent.bat` | Launcher mỏng gọi `bin/agent` (`bin\agent.exe`). `./agent` tự build lại khi mã nguồn mới hơn binary |
+| `scripts/build-agent.sh` | Build `bin/agent`: dùng Go trên máy nếu có, nếu không thì dùng image `golang` đã pin |
 
 ## Model
 
 - Mặc định ở mọi nơi là `gemini-4-hydrogen` (`DEFAULT_MODEL`). Profile không đặt `model` riêng.
   Argon và Carbon chỉ dùng khi người dùng chỉ định rõ `--model`.
 - Provider mặc định là Vertex AI bằng API key (`DEFAULT_PROVIDER=vertex`, `GOOGLE_CLOUD_API_KEY`);
-  AI Studio (`GEMINI_API_KEY`) chỉ dùng khi chỉ định `--provider aistudio`. Bảng `PROVIDERS` trong
-  `orchestrator.py` là nguồn duy nhất ánh xạ provider → OpenShell provider / env key / pi provider.
+  AI Studio (`GEMINI_API_KEY`) chỉ dùng khi chỉ định `--provider aistudio`. Bảng `Providers` trong
+  `internal/config/config.go` là nguồn duy nhất ánh xạ provider → OpenShell provider / env key / pi provider.
 - Code chọn model phải đọc từ config/env, không hardcode rải rác.
 - Xử lý 429 bằng retry + exponential backoff; giới hạn số sandbox song song.
 
@@ -50,11 +53,20 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 - Thay đổi nhỏ, đúng phạm vi yêu cầu; không refactor ngoài lề.
 - Trước khi báo xong, chạy các check có sẵn:
   - `docker compose config` (compose hợp lệ)
-  - `python3 -m py_compile orchestrator/orchestrator.py`
+  - `go vet ./...` và `go test -race ./...` (hoặc `bash tests/run-all.sh` cho mọi bộ test offline)
+  - `GOOS=windows go build ./cmd/agent` và `GOOS=darwin go build ./cmd/agent` (CLI phải build được trên mọi nền tảng)
   - `bash -n bootstrap.sh agent` (và `shellcheck` nếu có)
   - smoke test: `./agent run "Create hello.py printing hi, run it"` → `status: done`
 - Báo cáo trung thực check nào fail; không che giấu.
 - Commit message ngắn, mô tả *tại sao*; không commit lên `main` nếu chưa được yêu cầu.
+
+## Go
+
+- Dùng skill `go-best-practices`: `main.go` chỉ gọi `Execute()`, một đường bootstrap duy nhất cho mọi
+  chế độ, shutdown có thứ tự, test goroutine bằng `-race` và `goleak`.
+- Package trong `internal/` không phụ thuộc vòng; `client` (chạy trên host, có cả Windows) không được
+  import package chỉ chạy trên Linux (`status`, `task`, ...).
+- Toolchain và dependency đều được pin: `go.mod` (`go 1.27.4`) và image `golang:1.27.4-bookworm`.
 
 ## Ngôn ngữ
 

@@ -48,6 +48,9 @@ docker pull -q ghcr.io/nvidia/openshell/supervisor:0.1.8
 say "Building images (orchestrator + sandbox)"
 docker compose --profile build build
 
+say "Building the agent CLI (bin/agent)"
+./scripts/build-agent.sh
+
 say "Starting gateway + orchestrator"
 docker compose up -d gateway orchestrator
 
@@ -59,7 +62,7 @@ for _ in $(seq 1 30); do
 done
 
 say "Registering LLM providers (default: ${DEFAULT_PROVIDER:-vertex})"
-docker compose exec -T orchestrator python /app/orchestrator.py setup
+docker compose exec -T orchestrator orchestrator setup
 
 models="gemini-4-hydrogen gemini-4-argon gemini-4-carbon"
 if [ -n "${GOOGLE_CLOUD_API_KEY:-}" ]; then
