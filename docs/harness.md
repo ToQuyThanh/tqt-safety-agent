@@ -1,103 +1,103 @@
-# Cấu hình harness (pi): context, skill, extension, prompt
+# Harness configuration (pi): context, skills, extensions, prompts
 
-Thư mục `harness/` chứa toàn bộ cấu hình của pi chạy trong sandbox. Lúc bắt đầu mỗi task, orchestrator đẩy nó vào `/sandbox/.pi/agent` (là `PI_CODING_AGENT_DIR`). Vì vậy **sửa file trong `harness/` thì task kế tiếp dùng ngay**, không cần build lại image.
+The `harness/` folder holds the whole configuration of the pi agent that runs in the sandbox. At the start of every task, the orchestrator pushes it to `/sandbox/.pi/agent` (which is `PI_CODING_AGENT_DIR`). So **edits in `harness/` take effect on the next task**, with no image rebuild.
 
 ```
 harness/
-├── _shared/                  # áp dụng cho MỌI profile (đẩy vào trước)
-│   ├── settings.json         # model/thinking mặc định, retry 429, compaction, project trust
-│   ├── models.json           # gemini-4-* cho provider google-vertex (mặc định) và google (AI Studio)
-│   ├── AGENTS.md             # context chung: môi trường sandbox, luật an toàn
-│   ├── extensions/guard.ts   # chặn lệnh nguy hiểm, chặn ghi ngoài workspace, che secret
-│   ├── extensions/truncation.ts  # giải thích câu trả lời bị cắt (stopReason length) trong TUI
-│   ├── extensions/subagent/  # tool `subagent` (single/parallel/chain), xem docs/subagents.md
+├── _shared/                  # applies to EVERY profile (pushed first)
+│   ├── settings.json         # default model/thinking, 429 retry, compaction, project trust
+│   ├── models.json           # gemini-4-* for the google-vertex (default) and google (AI Studio) providers
+│   ├── AGENTS.md             # shared context: the sandbox environment, safety rules
+│   ├── extensions/guard.ts   # blocks dangerous commands and writes outside the workspace, redacts secrets
+│   ├── extensions/truncation.ts  # explains truncated answers (stopReason length) in the TUI
+│   ├── extensions/subagent/  # the `subagent` tool (single/parallel/chain), see docs/subagents.md
 │   ├── agents/               # scout (DeepSeek), planner, reviewer, worker, verifier
 │   ├── skills/
-│   │   ├── prompt-refiner/   # bước 1 mỗi task: viết lại prompt cho rõ, đủ
-│   │   ├── autorun-preflight/ # bước 2: chốt phạm vi, tiêu chí xong, giới hạn
-│   │   ├── run-tests/        # phát hiện và chạy test/lint
-│   │   ├── verify/           # tự kiểm tra trước khi báo xong (test gọn / screenshot UI)
-│   │   └── task-report/      # format báo cáo cuối task
+│   │   ├── prompt-refiner/   # step 1 of every task: rewrite the prompt so it is clear and complete
+│   │   ├── autorun-preflight/ # step 2: settle scope, done criteria, limits
+│   │   ├── run-tests/        # detect and run tests/linters
+│   │   ├── verify/           # self-check before reporting done (focused tests / UI screenshot)
+│   │   └── task-report/      # format of the final task report
 │   └── prompts/              # /fix-tests, /implement, /scout-and-plan, /implement-and-review
-├── default/                  # profile mặc định
-│   ├── profile.json          # policy mặc định của profile (KHÔNG đẩy vào sandbox)
-│   └── APPEND_SYSTEM.md      # vai trò của agent
+├── default/                  # the default profile
+│   ├── profile.json          # the profile's default policy (NOT pushed into the sandbox)
+│   └── APPEND_SYSTEM.md      # the agent's role
 ├── security-review/
-│   ├── profile.json          # policy offline, thinking high
-│   ├── APPEND_SYSTEM.md      # vai trò reviewer, chỉ ghi SECURITY_REPORT.md
+│   ├── profile.json          # offline policy, thinking high
+│   ├── APPEND_SYSTEM.md      # reviewer role, writes only SECURITY_REPORT.md
 │   └── skills/secure-code-review/SKILL.md
-└── review/                   # dùng bởi `./agent review <id>`: kiểm tra lại task, ghi REVIEW.md + verdict
+└── review/                   # used by `./agent review <id>`: re-checks a task, writes REVIEW.md + verdict
 ```
 
-Trước khi đẩy vào sandbox, orchestrator gộp `_shared/` với profile thành một bản trong thư mục tạm, rồi sửa:
-`baseUrl` của Vertex (khi có `GOOGLE_CLOUD_PROJECT`), và bỏ dòng `model:` của agent nào dùng provider chưa có key.
+Before pushing it into the sandbox, the orchestrator merges `_shared/` with the profile into a temporary folder, then adjusts it:
+it sets Vertex's `baseUrl` (when `GOOGLE_CLOUD_PROJECT` is set) and removes the `model:` line of any agent whose provider has no key.
 
-**Overlay:** `_shared/` được đẩy vào trước, sau đó đến `<profile>/`. File trùng tên thì file của profile **thay thế** file trong `_shared/`; các file còn lại được gộp chung.
-Ví dụ: muốn một profile có `settings.json` riêng thì phải sao chép đủ nội dung của `_shared/settings.json` sang rồi sửa.
+**Overlay:** `_shared/` is pushed first, then `<profile>/`. When names collide, the profile's file **replaces** the one in `_shared/`; all other files are merged.
+For example, to give a profile its own `settings.json`, copy the full contents of `_shared/settings.json` and edit the copy.
 
-## Kết quả đã verify (issue #15)
+## Verified results (issue #15)
 
-Profile mặc định yêu cầu agent tóm tắt ngắn gọn (làm gì, kết quả, còn vấn đề gì; không dump log) và
-tự kiểm tra trước khi báo xong bằng skill `verify`:
+The default profile asks the agent for a short summary (what it did, the result, what is still open; no log dumps) and
+to check its own work before reporting done, using the `verify` skill:
 
-- Task code: vài case trọng tâm (bình thường, biên, lỗi), không viết suite dài.
-- Task UI/thiết kế: chụp screenshot rồi đối chiếu từng yêu cầu.
-- Kiểm tra chạy nền bằng agent `verifier` qua tool `subagent` (chế độ parallel); agent chính chỉ nhận kết luận
-  PASS/FAIL. Skill giới hạn 3 task mỗi lần gọi; extension tự chạy 2 cùng lúc, tối đa 8 task (giảm 429).
-- Phần `Verification` của báo cáo cuối ghi rõ đã verify bằng gì và pass/fail.
+- Code tasks: a few focused cases (normal, edge, error), not a long suite.
+- UI/design tasks: take a screenshot and check it against each requirement.
+- Checks run in the background through the `verifier` agent via the `subagent` tool (parallel mode); the main agent only receives
+  the PASS/FAIL conclusion. The skill caps each call at 3 tasks; the extension runs 2 at a time, at most 8 tasks (fewer 429s).
+- The `Verification` section of the final report states what was verified and how, and whether it passed.
 
-**Screenshot:** image sandbox hiện **chưa có** headless browser (`sandbox-image/Dockerfile` chỉ có node, python, git...).
-Policy `offline` không cho tải về lúc chạy nên skill không tự cài. Khi không có, skill kiểm tra cấu trúc HTML/CSS và
-ghi `Not verified: no screenshot tool in sandbox`. `TODO(verify)`: thêm chromium vào image lúc build (không cần egress
-lúc chạy) sau khi chọn và pin được phiên bản.
+**Screenshots:** the sandbox image does **not yet** include a headless browser (`sandbox-image/Dockerfile` has only node, python, git...).
+The `offline` policy does not allow downloads at run time, so the skill does not install one. Without one, the skill checks the HTML/CSS structure and
+writes `Not verified: no screenshot tool in sandbox`. `TODO(verify)`: add chromium to the image at build time (no egress needed
+at run time) once a version has been chosen and pinned.
 
-## Hỏi trước khi chạy, không hỏi trong lúc chạy (preflight)
+## Ask before the run, not during it (preflight)
 
-Mọi task bắt đầu bằng 2 skill, theo thứ tự ghi trong `_shared/AGENTS.md`:
+Every task starts with 2 skills, in the order given in `_shared/AGENTS.md`:
 
-1. `prompt-refiner`: viết lại yêu cầu cho rõ và đủ (mục tiêu, bối cảnh, kết quả cần có, ràng buộc,
-   tiêu chí xong, giả định), lưu ở `artifacts/notes/refined-prompt.md`.
-2. `autorun-preflight`: chốt phạm vi, những gì không đụng tới, tiêu chí xong và giới hạn (số vòng sửa,
-   hành động phá huỷ...), lưu ở `artifacts/notes/preflight.md`.
+1. `prompt-refiner`: rewrites the request so it is clear and complete (goal, context, expected output, constraints,
+   done criteria, assumptions), saved to `artifacts/notes/refined-prompt.md`.
+2. `autorun-preflight`: settles the scope, what not to touch, the done criteria and the limits (number of fix rounds,
+   destructive actions...), saved to `artifacts/notes/preflight.md`.
 
-`./agent run` chạy trên terminal sẽ hỏi **trước khi** chạy:
+`./agent run` in a terminal asks **before** running:
 
-1. Một lượt sandbox ngắn (mất vài giây, một lần gọi model; chỉ thấy tên file của workspace, không thấy
-   nội dung) chạy 2 skill ở chế độ preflight và trả về prompt đã refine, phạm vi, tiêu chí xong, giới hạn
-   và tối đa 3 câu hỏi, mỗi câu có sẵn đáp án mặc định.
-2. Bạn trả lời từng câu (Enter = dùng đáp án mặc định), rồi chọn `Y` (chạy), `n` (huỷ, không chạy gì,
-   exit 130) hoặc `e` (thêm ghi chú cho agent).
-3. Prompt của task là bản đã refine cộng với mục `## Preflight (confirmed by the user before the run)`
-   (yêu cầu gốc, phạm vi, tiêu chí, câu trả lời). Từ đây task chạy không hỏi gì nữa. Câu hỏi và câu trả
-   lời được lưu ở `results/tasks/<id>/preflight/preflight.json`.
+1. A short sandbox pass (a few seconds, one model call; it sees only the workspace's file names, not their
+   contents) runs the 2 skills in preflight mode and returns the refined prompt, scope, done criteria, limits
+   and up to 3 questions, each with a default answer.
+2. You answer each question (Enter = use the default), then choose `Y` (run), `n` (cancel, nothing runs,
+   exit 130) or `e` (add a note for the agent).
+3. The task's prompt is the refined version plus a `## Preflight (confirmed by the user before the run)` section
+   (the original request, scope, criteria, answers). From then on the task runs without asking anything. The questions and
+   answers are saved in `results/tasks/<id>/preflight/preflight.json`.
 
-Không hỏi khi: có `--yes`/`-y`, `AGENT_PREFLIGHT=0`, stdin/stdout không phải terminal (script, pipe,
-CI), hoặc gọi qua HTTP API. Khi đó agent tự viết contract với phạm vi hẹp nhất hợp lý và ghi giả định vào
-báo cáo cuối. Nếu lượt preflight lỗi (model lỗi, JSON hỏng, quá `PREFLIGHT_TIMEOUT_SECONDS`, mặc định 300),
-CLI hỏi có chạy với prompt gốc không. `agent chat` không có lượt này: agent hỏi thẳng trong chat nếu cần.
-Profile `review` bỏ qua cả 2 skill.
+No questions are asked with `--yes`/`-y`, with `AGENT_PREFLIGHT=0`, when stdin/stdout is not a terminal (scripts, pipes,
+CI), or through the HTTP API. In those cases the agent writes its own contract with the narrowest reasonable scope and records its
+assumptions in the final report. If the preflight pass fails (model error, broken JSON, over `PREFLIGHT_TIMEOUT_SECONDS`, default 300),
+the CLI asks whether to run with the original prompt. `agent chat` has no such pass: the agent asks directly in the chat when needed.
+The `review` profile skips both skills.
 
-## Pi đọc gì và ở đâu
+## What pi reads, and where
 
-| File | Tác dụng |
+| File | Effect |
 |---|---|
-| `AGENTS.md` | Context, luôn được nạp vào prompt. Pi còn nạp thêm `AGENTS.md`/`CLAUDE.md` nằm trong workspace (của project được upload) |
-| `APPEND_SYSTEM.md` | Thêm vào cuối system prompt mặc định của pi. Dùng cho vai trò của từng profile |
-| `SYSTEM.md` | **Thay thế toàn bộ** system prompt của pi. Chỉ dùng khi thật sự cần |
-| `settings.json` | Thiết lập của pi ([danh sách field](https://pi.dev/docs/settings)) |
-| `models.json` | Model và provider tuỳ chỉnh |
-| `skills/<tên>/SKILL.md` | Skill. Chỉ tên và mô tả nằm trong prompt; nội dung được nạp khi cần |
-| `extensions/*.ts` | Extension TypeScript, nạp bằng jiti, không cần build |
-| `prompts/<tên>.md` | Prompt template, gọi bằng `/<tên>` ở đầu prompt |
+| `AGENTS.md` | Context, always loaded into the prompt. pi also loads `AGENTS.md`/`CLAUDE.md` found in the workspace (of the uploaded project) |
+| `APPEND_SYSTEM.md` | Appended to pi's default system prompt. Used for each profile's role |
+| `SYSTEM.md` | **Replaces** pi's whole system prompt. Use only when really needed |
+| `settings.json` | pi settings ([list of fields](https://pi.dev/docs/settings)) |
+| `models.json` | Custom models and providers |
+| `skills/<name>/SKILL.md` | A skill. Only its name and description are in the prompt; the body is loaded on demand |
+| `extensions/*.ts` | TypeScript extensions, loaded with jiti, no build step |
+| `prompts/<name>.md` | Prompt templates, invoked with `/<name>` at the start of a prompt |
 
-`settings.json` đặt `"defaultProjectTrust": "never"`. Nhờ vậy `.pi/` trong project được upload (có thể chứa extension, tức là code chạy được) **không được nạp**, nhưng `AGENTS.md` của project vẫn được đọc như context.
+`settings.json` sets `"defaultProjectTrust": "never"`. As a result, `.pi/` in an uploaded project (which may contain extensions, i.e. executable code) **is not loaded**, while the project's `AGENTS.md` is still read as context.
 
-## Tạo profile mới
+## Creating a new profile
 
 ```bash
 mkdir -p harness/data-analyst/skills/csv-report
 cat > harness/data-analyst/profile.json <<'EOF'
-{ "description": "Phân tích CSV/Excel, xuất báo cáo markdown + biểu đồ.", "policy": "python" }
+{ "description": "Analyze CSV/Excel data, produce a markdown report + charts.", "policy": "python" }
 EOF
 cat > harness/data-analyst/APPEND_SYSTEM.md <<'EOF'
 You are a data analyst. Load data with pandas, check data quality first,
@@ -105,16 +105,16 @@ and write REPORT.md plus PNG charts into the workspace.
 EOF
 ```
 
-Dùng profile:
+Use the profile:
 
 ```bash
-./agent run "Phân tích doanh thu theo tháng" --profile data-analyst --input ./sales.csv
-./agent config        # xem danh sách profile/policy/model
+./agent run "Analyze revenue by month" --profile data-analyst --input ./sales.csv
+./agent config        # list profiles/policies/models
 ```
 
-Các field của `profile.json` đều tuỳ chọn: `description`, `policy`, `model`, `thinking` (`off|minimal|low|medium|high`). Tham số truyền trong request luôn được ưu tiên hơn. Theo quy ước của repo, **không đặt `model`** trong profile, để mọi profile dùng chung `DEFAULT_MODEL` (Hydrogen).
+Every field of `profile.json` is optional: `description`, `policy`, `model`, `thinking` (`off|minimal|low|medium|high`). Parameters passed in the request always take precedence. By repo convention, **do not set `model`** in a profile, so every profile shares `DEFAULT_MODEL` (Hydrogen).
 
-## Viết skill
+## Writing a skill
 
 ```markdown
 ---
@@ -127,102 +127,102 @@ description: Build a markdown report with charts from CSV/Excel data. Use when a
 2. ...
 ```
 
-- `description` quyết định lúc nào model dùng skill: ghi rõ skill **làm gì** và **khi nào dùng**.
-- Script và tài liệu đi kèm đặt trong thư mục skill, tham chiếu bằng đường dẫn tương đối.
-- Ép dùng một skill: bắt đầu prompt bằng `/skill:csv-report ...`.
+- `description` decides when the model uses the skill: state clearly **what** the skill does and **when** to use it.
+- Put scripts and supporting documents in the skill folder and reference them with relative paths.
+- To force a skill: start the prompt with `/skill:csv-report ...`.
 
-## Extension `guard.ts`
+## The `guard.ts` extension
 
-Đây là lớp chặn **phụ**. Ranh giới bảo mật thật là OpenShell (Landlock, seccomp, network policy). Extension này dùng để fail sớm, trả lý do rõ ràng cho model và giữ secret khỏi transcript:
+This is a **secondary** blocking layer. The real security boundary is OpenShell (Landlock, seccomp, network policy). This extension exists to fail early, give the model a clear reason and keep secrets out of the transcript:
 
-- Chặn lệnh bash: `rm -rf /`, `~`, `/sandbox`; `printenv`/`env`/`export -p`; `echo $..._KEY`/`_TOKEN`/...; đọc `/proc/*/environ`; `nc`/`ncat`/`socat`/`telnet`; `curl … | sh`; `sudo`/`su`.
-  Luật chỉ khớp ở **đầu một lệnh** (đầu chuỗi, sau `;`, `&&`, `||`, `|`, `$(`, backtick, xuống dòng,
-  có thể kèm `VAR=…`, `exec`/`nohup`/`xargs`… và đường dẫn như `/usr/bin/`). Nhờ vậy các lệnh như
-  `cp .env.example .env`, `cd env`, `ls *.nc`, `wget -nc`, `echo $TOKENIZER` không bị chặn nhầm.
-- **Timeout mặc định cho bash:** lệnh bash nào model không đặt `timeout` thì guard đặt `timeout = 600` giây
-  (pi cho phép sửa `event.input` trong `tool_call`, xem `docs/extensions.md` của pi, mục `tool_call`).
-  Đổi bằng env `TQT_BASH_TIMEOUT_S` (`0` = tắt). Subagent cũng nạp guard nên cũng có timeout này.
-- Chặn `write`/`edit` ra ngoài `/sandbox/work`, `/sandbox/artifacts` (working files để review) và `/tmp`.
-- Che (`[REDACTED]`) các chuỗi trông giống API key, token, placeholder của OpenShell trong output của tool.
+- Blocks bash commands: `rm -rf /`, `~`, `/sandbox`; `printenv`/`env`/`export -p`; `echo $..._KEY`/`_TOKEN`/...; reading `/proc/*/environ`; `nc`/`ncat`/`socat`/`telnet`; `curl … | sh`; `sudo`/`su`.
+  Rules match only at **the start of a command** (start of the string, after `;`, `&&`, `||`, `|`, `$(`, a backtick or a newline,
+  optionally preceded by `VAR=…`, `exec`/`nohup`/`xargs`… and a path such as `/usr/bin/`). As a result, commands like
+  `cp .env.example .env`, `cd env`, `ls *.nc`, `wget -nc`, `echo $TOKENIZER` are not blocked by mistake.
+- **Default bash timeout:** for any bash command where the model sets no `timeout`, the guard sets `timeout = 600` seconds
+  (pi allows editing `event.input` in `tool_call`; see pi's `docs/extensions.md`, section `tool_call`).
+  Change it with the env var `TQT_BASH_TIMEOUT_S` (`0` = off). Subagents load the guard too, so they get the same timeout.
+- Blocks `write`/`edit` outside `/sandbox/work`, `/sandbox/artifacts` (working files kept for review) and `/tmp`.
+- Redacts (`[REDACTED]`) strings that look like API keys, tokens or OpenShell placeholders in tool output.
 
-Thêm luật mới: thêm một dòng vào `BLOCKED_BASH` (dùng `cmd(...)` để neo ở đầu lệnh) hoặc `SECRET_PATTERNS`,
-rồi thêm ca chặn/không chặn vào bảng trong `tests/harness/guard.test.mjs`. Một extension mới chỉ cần export default
-`function (pi) { pi.on("tool_call", ...) }`. Xem [docs extension của pi](https://pi.dev/docs/extensions).
+To add a rule, add a line to `BLOCKED_BASH` (use `cmd(...)` to anchor it at the start of a command) or to `SECRET_PATTERNS`,
+then add blocked/allowed cases to the table in `tests/harness/guard.test.mjs`. A new extension only needs a default export
+`function (pi) { pi.on("tool_call", ...) }`. See [pi's extension docs](https://pi.dev/docs/extensions).
 
-## Test harness (offline)
+## Harness tests (offline)
 
 ```bash
 tests/harness/run.sh
 ```
 
-- `guard.test.mjs`: bảng lệnh được phép / bị chặn, timeout mặc định, quyền ghi.
-- `subagent-helpers.test.mjs`: hàm thuần của extension subagent (throttle, slim transcript, cwd, stderr).
-- `harness-e2e.test.mjs`: nạp **harness thật** vào `pi` cài trên máy (cùng version với image) và chạy với
-  một provider giả (`fake-llm.mjs`, OpenAI-compatible, trả lời theo kịch bản). Kiểm tra extension nạp
-  không lỗi, timeout bash/subagent, giới hạn output parallel/chain, `stopReason: length`, cwd sai.
-  Bỏ qua nếu không có `pi`.
-- `measure-events.mjs`: đo kích thước `events.jsonl` của một lần chạy 4 scout song song.
-  `TQT_HARNESS_DIR=<thư mục harness khác>` để so với bản cũ (ví dụ `git archive HEAD harness`).
+- `guard.test.mjs`: the table of allowed / blocked commands, the default timeout, write permissions.
+- `subagent-helpers.test.mjs`: pure functions of the subagent extension (throttling, slim transcript, cwd, stderr).
+- `harness-e2e.test.mjs`: loads the **real harness** into a locally installed `pi` (the same version as the image) and runs it against
+  a fake provider (`fake-llm.mjs`, OpenAI-compatible, scripted replies). It checks that the extensions load
+  without errors, the bash/subagent timeouts, parallel/chain output limits, `stopReason: length` and a bad cwd.
+  Skipped if `pi` is not installed.
+- `measure-events.mjs`: measures the size of `events.jsonl` for a run with 4 parallel scouts.
+  Set `TQT_HARNESS_DIR=<another harness folder>` to compare with an older version (e.g. `git archive HEAD harness`).
 
-## Thiết lập đáng chỉnh trong `_shared/settings.json`
+## Settings worth tuning in `_shared/settings.json`
 
-| Field | Hiện tại | Ghi chú |
+| Field | Current value | Notes |
 |---|---|---|
-| `modelThinkingLevels` | hydrogen=medium, argon=medium, carbon=high, deepseek-flash=low | Mức thinking theo model (Hydrogen = medium, issue #13). Profile `review` / `security-review` giữ `thinking: high` có chủ ý: re-validate cần suy luận sâu hơn task thường |
-| `hideThinkingBlock` | `true` | Chỉ ẩn khối thinking trong transcript của TUI (`./agent chat`). **Không giảm token**: model vẫn thinking và tính phí như cũ; chỉ hạ level mới giảm. Không ảnh hưởng `--mode json`: `events.jsonl` vẫn chứa khối thinking thô, còn `summary` trong `status.json` chỉ lấy block `text` nên không có thinking |
-| `retry.*` | agent retry 6 lần, backoff từ 4s tới 60s; `provider.maxRetries: 0` | Xử lý lỗi 429. Theo `docs/settings.md` của pi 1.5.2 (mục Retry): *"Keep `retry.provider.maxRetries` at `0` unless provider-level retries are required. Provider retries can delay Pi from handling quota and usage-limit errors itself."* Trước đây 3 lần provider retry lồng trong 4 lần agent retry làm 429 kéo dài |
-| `compaction.*` | bật | Tóm tắt context khi gần đầy |
-| `defaultProjectTrust` | `never` | Không nạp `.pi/` từ code được upload |
+| `modelThinkingLevels` | hydrogen=medium, argon=medium, carbon=high, deepseek-flash=low | Thinking level per model (Hydrogen = medium, issue #13). The `review` / `security-review` profiles keep `thinking: high` on purpose: re-validation needs deeper reasoning than a normal task |
+| `hideThinkingBlock` | `true` | Only hides the thinking block in the TUI transcript (`./agent chat`). **It does not save tokens**: the model still thinks and is billed the same; only a lower level saves tokens. It does not affect `--mode json`: `events.jsonl` still contains the raw thinking blocks, while `summary` in `status.json` takes only `text` blocks and so has no thinking |
+| `retry.*` | agent retries 6 times, backoff from 4s to 60s; `provider.maxRetries: 0` | Handles 429 errors. Per pi 1.5.2's `docs/settings.md` (Retry section): *"Keep `retry.provider.maxRetries` at `0` unless provider-level retries are required. Provider retries can delay Pi from handling quota and usage-limit errors itself."* Previously, 3 provider retries nested inside 4 agent retries made 429s drag on |
+| `compaction.*` | on | Summarizes the context when it is nearly full |
+| `defaultProjectTrust` | `never` | Does not load `.pi/` from uploaded code |
 
-- **Không đặt `enabledModels`.** Field này chỉ dùng cho chọn model lúc khởi động và Ctrl+P cycling
-  (`docs/settings.md`: *"Model patterns used for startup selection and model cycling"*). Orchestrator luôn
-  truyền `--model`, còn pattern của provider chưa có key làm pi in `Warning: No models match pattern ...`
-  ra stderr ở mọi lần chạy. Trong `./agent chat` vẫn đổi model bằng `/model`.
+- **Do not set `enabledModels`.** This field is only used for model selection at startup and Ctrl+P cycling
+  (`docs/settings.md`: *"Model patterns used for startup selection and model cycling"*). The orchestrator always
+  passes `--model`, and patterns for providers without a key make pi print `Warning: No models match pattern ...`
+  to stderr on every run. In `./agent chat` you can still switch models with `/model`.
 
-### Giới hạn context/output của Gemini 4
+### Gemini 4 context/output limits
 
-Context window của mọi model đang dùng là ~1M token (`pi --list-models` với `models.json` của repo):
+Every model in use has a context window of ~1M tokens (`pi --list-models` with the repo's `models.json`):
 
-| Model | Context | Max output | Nguồn |
+| Model | Context | Max output | Source |
 |---|---|---|---|
-| `gemini-4-hydrogen`, `gemini-4-carbon` | 1.0M | 65.5K | `"contextWindow": 1048576`, `"maxTokens": 65536` trong `models.json` (cả `google-vertex` và `google`) |
-| `gemini-4-argon` | 1.0M | 65.5K (Vertex) / 32.8K (AI Studio) | catalog có sẵn của pi 1.5.2 |
-| `deepseek-flash`, `deepseek-v4-pro` | 1M | 384K | catalog có sẵn của pi 1.5.2 |
+| `gemini-4-hydrogen`, `gemini-4-carbon` | 1.0M | 65.5K | `"contextWindow": 1048576`, `"maxTokens": 65536` in `models.json` (both `google-vertex` and `google`) |
+| `gemini-4-argon` | 1.0M | 65.5K (Vertex) / 32.8K (AI Studio) | pi 1.5.2's built-in catalog |
+| `deepseek-flash`, `deepseek-v4-pro` | 1M | 384K | pi 1.5.2's built-in catalog |
 
-Hydrogen/Carbon là model khai báo thêm trong `models.json`, nên khi thiếu `contextWindow` pi lấy mặc định `128000`
-(`docs/models-configuration.md`). Con số 1M lấy theo người vận hành và khớp với Argon trong catalog; metadata
-API của Vertex không dùng được với API key (`401 API keys are not supported by this API`).
+Hydrogen and Carbon are declared additionally in `models.json`, so when `contextWindow` is missing pi falls back to `128000`
+(`docs/models-configuration.md`). The 1M figure comes from the operator and matches Argon in the catalog; Vertex's metadata
+API cannot be used with an API key (`401 API keys are not supported by this API`).
 
-**Giới hạn output (`maxTokens`).** Trước đây Hydrogen/Carbon dùng mặc định `16384` của pi. Thinking của Gemini 4
-tính chung vào budget output, nên prompt dài có thể hết budget ngay trong phần thinking: chat chỉ hiện
-`Response was truncated before completion.` và lượt "continue" lại thinking từ đầu (issue #10). Vertex nhận
-`maxOutputTokens` tới `1048576` và từ chối `1048577` (đã thử ngày 2026-11-17 với Hydrogen; Carbon báo cùng mức
-tối đa). Repo đặt `65536`, bằng giá trị của Argon trong catalog pi: đủ chỗ cho thinking cộng câu trả lời mà vẫn
-chặn được một lượt chạy lan man. pi tự kẹp `maxTokens` theo phần context còn trống (`clampMaxTokensToContext`),
-nên giá trị này không làm hỏng request khi input lớn.
+**Output limit (`maxTokens`).** Hydrogen and Carbon used to get pi's default of `16384`. Gemini 4's thinking counts toward
+the output budget, so a long prompt could use up the budget during thinking alone: the chat showed only
+`Response was truncated before completion.`, and a "continue" turn started thinking again from scratch (issue #10). Vertex accepts
+`maxOutputTokens` up to `1048576` and rejects `1048577` (tested on 2026-11-17 with Hydrogen; Carbon reports the same
+maximum). The repo sets `65536`, the same as Argon in pi's catalog: enough room for thinking plus the answer while still
+cutting off a rambling run. pi clamps `maxTokens` to the remaining context space (`clampMaxTokensToContext`),
+so this value does not break requests with large inputs.
 
-**Thinking không giới hạn được bằng token.** pi điều khiển Gemini 4 bằng `thinkingLevel` (`LOW`/`MEDIUM`/`HIGH`),
-không bằng budget, nên `thinkingBudgets` trong `settings.json` không có tác dụng với các model này. Muốn thinking
-ngắn hơn thì hạ level: `--thinking low` / `minimal`, hoặc `/thinking` trong chat.
+**Thinking cannot be capped by tokens.** pi controls Gemini 4 through `thinkingLevel` (`LOW`/`MEDIUM`/`HIGH`),
+not through a budget, so `thinkingBudgets` in `settings.json` has no effect on these models. For shorter thinking, lower
+the level: `--thinking low` / `minimal`, or `/thinking` in chat.
 
-**Khi vẫn bị cắt.** Extension `extensions/truncation.ts` hiện cảnh báo trong TUI kèm số token output đã dùng và
-gợi ý (hạ thinking, chia nhỏ yêu cầu, đổi model). Task `run` báo `status: failed` với lỗi
-`output truncated (stopReason length): ...` và gợi ý tương tự; extension subagent coi trường hợp này là `failed`.
+**When it is still truncated.** The `extensions/truncation.ts` extension shows a warning in the TUI with the number of output tokens used and
+suggestions (lower thinking, split the request, switch models). A `run` task reports `status: failed` with the error
+`output truncated (stopReason length): ...` and similar suggestions; the subagent extension treats this case as `failed`.
 
-Compaction chạy khi context gần `contextWindow - compaction.reserveTokens`. Với 1M thì phiên dài giữ được nhiều
-lịch sử hơn, nhưng mỗi request cũng gửi nhiều token input hơn trước khi compaction kích hoạt.
+Compaction runs when the context nears `contextWindow - compaction.reserveTokens`. With 1M, long sessions keep more
+history, but each request also sends more input tokens before compaction kicks in.
 
 ### Prompt caching
 
-Caching đã bật mặc định và không cần cấu hình thêm:
+Caching is on by default and needs no extra configuration:
 
-- **Gemini (Vertex / AI Studio):** dùng implicit caching phía Google. pi 1.5.2 không tạo `cachedContents` tường
-  minh; token cache trúng được báo trong `usage.cacheRead` (`cachedContentTokenCount`) và không bị tính là input.
-- **DeepSeek:** cache theo prefix tự động phía DeepSeek; pi đọc cache hit từ usage.
-- `PI_CACHE_RETENTION=long` chỉ có tác dụng với Anthropic/OpenAI, nên không đặt.
-- `cacheWarming` chỉ chạy khi model khai báo `promptCache` (thời gian sống của cache). Google không công bố con số
-  này cho implicit caching, và warming tốn thêm request, nên repo không khai báo.
+- **Gemini (Vertex / AI Studio):** uses Google's implicit caching. pi 1.5.2 does not create explicit `cachedContents`;
+  cache hits are reported in `usage.cacheRead` (`cachedContentTokenCount`) and are not billed as input.
+- **DeepSeek:** automatic prefix caching on DeepSeek's side; pi reads cache hits from usage.
+- `PI_CACHE_RETENTION=long` only affects Anthropic/OpenAI, so it is not set.
+- `cacheWarming` only runs when a model declares `promptCache` (the cache lifetime). Google publishes no such figure
+  for implicit caching, and warming costs extra requests, so the repo does not declare it.
 
-Cache chỉ trúng khi phần đầu prompt giữ nguyên (system prompt, tools, lịch sử cũ), nên turn đầu của một phiên
-luôn trượt. Số liệu từ các task trong `results/` (ngày 2026-11-17): Vertex Hydrogen có ~51% token input đọc từ
+The cache only hits when the start of the prompt stays the same (system prompt, tools, earlier history), so a session's first turn
+always misses. Figures from tasks in `results/` (2026-11-17): Vertex Hydrogen read ~51% of its input tokens from
 cache, DeepSeek Flash ~72%.

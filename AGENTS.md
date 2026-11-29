@@ -31,7 +31,7 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 | `sandbox-image/` | Dockerfile của sandbox: base + pi + toolchain |
 | `policies/` | Policy OpenShell (YAML), mỗi file một template. Mặc định `offline` (chỉ Gemini) |
 | `harness/` | Cấu hình pi: `_shared/` (settings, models, context, skills, extensions) + overlay theo profile |
-| `docs/` | Hướng dẫn: upload file, policy, harness |
+| `docs/` | Hướng dẫn (tiếng Anh): `guide.md` (cài đặt, sử dụng, API), upload file, policy, harness, subagent; sơ đồ `architecture.svg` (+ `.png` render bằng `rsvg-convert -z 2`) |
 | `providers/` | Provider profile OpenShell (Vertex, AI Studio, DeepSeek) |
 | `gateway/` | Template config gateway (`gateway.toml.tmpl`, render bởi bootstrap) |
 | `bootstrap.sh` | Setup idempotent: build, khởi động, đăng ký provider, xác minh model ID |
@@ -70,4 +70,4 @@ qua Google AI Studio. Toàn bộ cụm dựng bằng một `docker compose`.
 
 ## Ngôn ngữ
 
-Tài liệu viết tiếng Việt; tên biến, code, comment trong code dùng tiếng Anh.
+Tài liệu cho người dùng (`README.md`, `docs/`) viết tiếng Anh, README ngắn gọn (chi tiết đưa vào `docs/guide.md`); tên biến, code, comment trong code dùng tiếng Anh.

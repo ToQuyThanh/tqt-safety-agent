@@ -1,109 +1,109 @@
-# Subagent, DeepSeek và review lại task
+# Subagents, DeepSeek and task review
 
-pi không có sẵn tính năng "team". Repo dùng extension **subagent**, lấy từ ví dụ đi kèm pi 1.5.2
-(`examples/extensions/subagent`) và sửa lại cho sandbox. Extension nằm ở
-`harness/_shared/extensions/subagent/`, có trong mọi profile.
+pi has no built-in "team" feature. This repo uses a **subagent** extension, based on the example that ships with pi 1.5.2
+(`examples/extensions/subagent`) and adapted for the sandbox. The extension lives in
+`harness/_shared/extensions/subagent/` and is part of every profile.
 
-## Cách hoạt động
+## How it works
 
-Agent chính có thêm tool `subagent`. Mỗi lần gọi tool, extension chạy một tiến trình `pi`
-riêng trong **cùng sandbox**: cùng workspace, cùng policy, context trống. Có 3 chế độ:
+The main agent gets an extra `subagent` tool. Each tool call makes the extension start a separate `pi`
+process in the **same sandbox**: same workspace, same policy, empty context. There are 3 modes:
 
-| Chế độ | Tham số | Ghi chú |
+| Mode | Parameters | Notes |
 |---|---|---|
-| Single | `{ agent, task }` | Một agent, một việc |
-| Parallel | `{ tasks: [...] }` | Tối đa 8 task, chạy cùng lúc 2, mỗi task bắt đầu trễ ngẫu nhiên 0-1,5 s |
-| Chain | `{ chain: [...] }` | Chạy tuần tự; `{previous}` là output của bước trước |
+| Single | `{ agent, task }` | One agent, one job |
+| Parallel | `{ tasks: [...] }` | Up to 8 tasks, 2 at a time, each starting after a random 0-1.5 s delay |
+| Chain | `{ chain: [...] }` | Runs in sequence; `{previous}` is the previous step's output |
 
-Agent có sẵn, nằm trong `harness/_shared/agents/`:
+Built-in agents, in `harness/_shared/agents/`:
 
-| Agent | Model | Tool | Dùng khi |
+| Agent | Model | Tools | Use for |
 |---|---|---|---|
-| `scout` | `deepseek/deepseek-flash` (context 1M) | read, grep, find, ls, bash | Quét/đọc nhiều file, map codebase lớn |
-| `planner` | model của task (hydrogen) | read, grep, find, ls | Lập kế hoạch từ kết quả của scout |
-| `reviewer` | model của task | read, grep, find, ls, bash | Review thay đổi (chỉ đọc) |
-| `worker` | model của task | tất cả | Làm một phần việc đã được mô tả rõ |
+| `scout` | `deepseek/deepseek-flash` (1M context) | read, grep, find, ls, bash | Scanning/reading many files, mapping a large codebase |
+| `planner` | the task's model (Hydrogen) | read, grep, find, ls | Planning from the scouts' findings |
+| `reviewer` | the task's model | read, grep, find, ls, bash | Reviewing changes (read-only) |
+| `worker` | the task's model | all | Carrying out a clearly described piece of work |
 
-Prompt template cho workflow: `/implement <việc>` (scout → planner → worker),
-`/scout-and-plan <việc>`, `/implement-and-review <việc>`.
+Workflow prompt templates: `/implement <job>` (scout → planner → worker),
+`/scout-and-plan <job>`, `/implement-and-review <job>`.
 
 ```bash
-./agent run "/implement thêm cache cho session store" --workspace ~/code/app
-./agent run "Dùng 3 scout song song cho src/, lib/, tests/ để tìm mọi chỗ gọi X, rồi sửa" --workspace ~/code/app
+./agent run "/implement add a cache to the session store" --workspace ~/code/app
+./agent run "Use 3 parallel scouts on src/, lib/, tests/ to find every call to X, then fix them" --workspace ~/code/app
 ```
 
-Khác với bản ví dụ gốc của pi:
+Differences from pi's original example:
 
-- **Chỉ dùng agent của harness.** `agentScope` luôn là `user`. `.pi/agents/` trong workspace là code
-  người dùng upload lên, không đáng tin, và ở `--mode json` cũng không có UI để hỏi xác nhận.
-- **Không lồng nhau:** subagent không gọi được subagent (`TQT_SUBAGENT_DEPTH`).
-- **Mỗi lần chạy subagent đều được ghi lại** vào `/sandbox/artifacts/subagents/` (xem bên dưới).
+- **Only harness agents are used.** `agentScope` is always `user`. `.pi/agents/` in the workspace is code
+  the user uploaded, which is not trusted, and `--mode json` has no UI to ask for confirmation anyway.
+- **No nesting:** a subagent cannot call another subagent (`TQT_SUBAGENT_DEPTH`).
+- **Every subagent run is recorded** in `/sandbox/artifacts/subagents/` (see below).
 
-## Giới hạn và độ ổn định
+## Limits and stability
 
-| Cơ chế | Giá trị | Ghi chú |
+| Mechanism | Value | Notes |
 |---|---|---|
-| Timeout mỗi subagent | 900 s, env `TQT_SUBAGENT_TIMEOUT_S` (`0` = tắt) | Hết giờ thì tiến trình con bị dừng (SIGTERM, sau 5 s là SIGKILL), kết quả là `failed` với lỗi `Subagent timed out after ...` |
-| Timeout lệnh bash | 600 s, env `TQT_BASH_TIMEOUT_S` | Do `guard.ts` đặt khi model không truyền `timeout`; áp dụng cho cả agent chính lẫn subagent |
-| Song song | 2 cùng lúc + trễ ngẫu nhiên 0-1,5 s | Giảm 429 khi nhiều subagent gọi cùng provider |
-| Output trả về model | ≤ 50 KB / 2000 dòng (như tool có sẵn của pi) | Parallel: mỗi task được một phần bằng nhau, sau đó cả khối lại bị cắt lần nữa. Thông báo cắt ghi đường dẫn file `.md` đầy đủ trong `/sandbox/artifacts/subagents/` |
-| Chain `{previous}` | Cắt ≤ 50 KB trước khi thay vào | Task được đưa vào `pi` con qua **stdin**, không qua argv, nên không còn `E2BIG` khi task lớn |
-| `stopReason: "length"` | `failed` | Output bị cắt ở giới hạn token output của model, không được coi là thành công |
-| `cwd` | phải tồn tại và nằm trong `/sandbox` (hoặc cwd của phiên) | Sai thì báo lỗi rõ ràng, không chạy tiến trình con |
-| stderr | giữ 20 KB cuối | Cắt ngay khi đang đọc stream |
-| Tool details / `events.jsonl` | bản rút gọn | `details` chỉ giữ text và tool call của assistant (cắt ngắn) để hiển thị trong TUI; update gửi tối đa 1 lần/giây. Transcript đầy đủ nằm trong `<run>.json` (JSON không thụt lề) |
+| Timeout per subagent | 900 s, env `TQT_SUBAGENT_TIMEOUT_S` (`0` = off) | On timeout the child process is stopped (SIGTERM, then SIGKILL after 5 s) and the result is `failed` with `Subagent timed out after ...` |
+| Bash command timeout | 600 s, env `TQT_BASH_TIMEOUT_S` | Set by `guard.ts` when the model passes no `timeout`; applies to both the main agent and subagents |
+| Concurrency | 2 at a time + random 0-1.5 s delay | Fewer 429s when many subagents call the same provider |
+| Output returned to the model | ≤ 50 KB / 2000 lines (like pi's built-in tools) | Parallel: each task gets an equal share, then the whole block is truncated again. The truncation notice gives the full path of the `.md` file in `/sandbox/artifacts/subagents/` |
+| Chain `{previous}` | Truncated to ≤ 50 KB before substitution | The task is passed to the child `pi` over **stdin**, not argv, so large tasks no longer hit `E2BIG` |
+| `stopReason: "length"` | `failed` | The output was cut off at the model's output token limit, so it does not count as a success |
+| `cwd` | must exist and be inside `/sandbox` (or the session's cwd) | Otherwise a clear error is returned and no child process is started |
+| stderr | last 20 KB kept | Truncated while the stream is read |
+| Tool details / `events.jsonl` | slimmed down | `details` keeps only the assistant's text and tool calls (shortened) for display in the TUI; updates are sent at most once per second. The full transcript is in `<run>.json` (unindented JSON) |
 
-Đo bằng `tests/harness/measure-events.mjs` (4 scout song song, transcript lớn, provider giả): `events.jsonl`
-của agent chính giảm từ khoảng 22 MB xuống khoảng 0,45 MB, text trả cho model từ 200 KB xuống 48,6 KB.
+Measured with `tests/harness/measure-events.mjs` (4 parallel scouts, large transcripts, fake provider): the main agent's
+`events.jsonl` dropped from about 22 MB to about 0.45 MB, and the text returned to the model from 200 KB to 48.6 KB.
 
 ## DeepSeek
 
-- Key: `DEEPSEEK_API_KEY` trong `.env` (chỉ service orchestrator/gateway thấy). Provider profile:
-  `providers/deepseek.yaml`. Sandbox chỉ nhận placeholder; proxy của gateway thay bằng
-  `Authorization: Bearer <key>` khi request đi tới `api.deepseek.com`.
-- Egress: mọi policy có rule `deepseek_api` (`api.deepseek.com:443`, chỉ cho binary `node`).
-- Mọi provider có key đều được gắn vào sandbox. Nhờ vậy agent chính chạy Gemini nhưng scout vẫn
-  gọi được DeepSeek.
-- **Chưa có key:** orchestrator bỏ dòng `model:` của `scout` khi đẩy harness vào sandbox, và scout
-  dùng model của task (log: `agent scout: provider deepseek has no key, inherits the task model`).
-- Có thể dùng DeepSeek làm model chính: `--provider deepseek [--model deepseek-flash|deepseek-v4-pro]`.
-  Model mặc định của các task khác vẫn là `gemini-4-hydrogen`.
-- Đổi model cho scout: sửa `model:` trong `harness/_shared/agents/scout.md`. Đổi mức thinking:
-  `modelThinkingLevels` trong `harness/_shared/settings.json`.
+- Key: `DEEPSEEK_API_KEY` in `.env` (visible only to the orchestrator/gateway services). Provider profile:
+  `providers/deepseek.yaml`. The sandbox only receives a placeholder; the gateway's proxy replaces it with
+  `Authorization: Bearer <key>` when a request goes to `api.deepseek.com`.
+- Egress: every policy has a `deepseek_api` rule (`api.deepseek.com:443`, `node` binary only).
+- Every provider that has a key is attached to the sandbox. That way the main agent runs on Gemini while scouts can still
+  call DeepSeek.
+- **No key yet:** the orchestrator removes the `model:` line of `scout` when pushing the harness into the sandbox, and the scout
+  uses the task's model (log: `agent scout: provider deepseek has no key, inherits the task model`).
+- DeepSeek can be the main model: `--provider deepseek [--model deepseek-flash|deepseek-v4-pro]`.
+  The default model for other tasks is still `gemini-4-hydrogen`.
+- To change the scout's model, edit `model:` in `harness/_shared/agents/scout.md`. To change the thinking level:
+  `modelThinkingLevels` in `harness/_shared/settings.json`.
 
-## Working files và review lại
+## Working files and re-review
 
-Mỗi task lưu lại:
+Each task keeps:
 
 ```
 results/tasks/<id>/
-├── prompt.txt        prompt đầy đủ (status.json chỉ giữ 500 ký tự đầu)
-├── changes.txt       A/M/D <TAB> đường dẫn
-├── changes.patch     unified diff input/ → work/ (file nhị phân hoặc > 2 MB chỉ được liệt kê)
-├── artifacts/        = /sandbox/artifacts: KHÔNG được sync về --workspace
-│   ├── notes/, logs/ kế hoạch, output lệnh kiểm tra do agent ghi (skill task-report yêu cầu)
-│   └── subagents/    mỗi lần chạy subagent: <ts>-<agent>.md (task + output),
-│                     .json (transcript đầy đủ, usage, stderr), index.jsonl (danh sách)
-├── session/          session JSONL của pi (cả run và chat)
-└── events.jsonl      event stream của agent chính
+├── prompt.txt        the full prompt (status.json keeps only the first 500 characters)
+├── changes.txt       A/M/D <TAB> path
+├── changes.patch     unified diff input/ → work/ (binary files or files > 2 MB are only listed)
+├── artifacts/        = /sandbox/artifacts: NOT synced to --workspace
+│   ├── notes/, logs/ plans and check output written by the agent (required by the task-report skill)
+│   └── subagents/    one entry per subagent run: <ts>-<agent>.md (task + output),
+│                     .json (full transcript, usage, stderr), index.jsonl (the list)
+├── session/          pi's session JSONL (for both run and chat)
+└── events.jsonl      the main agent's event stream
 ```
 
 ```bash
-./agent artifacts <id>          # liệt kê notes / log / subagent run
-./agent review <id>             # tạo task mới kiểm tra lại task <id>
-./agent review <id> --policy python   # khi cần cài dependency để chạy lại test
+./agent artifacts <id>          # list notes / logs / subagent runs
+./agent review <id>             # create a new task that re-checks task <id>
+./agent review <id> --policy python   # when dependencies must be installed to re-run the tests
 ```
 
-`review` chạy profile `harness/review/` trong một sandbox mới:
+`review` runs the `harness/review/` profile in a new sandbox:
 
-- Workspace là `work/` của task cũ.
-- Thư mục `/sandbox/review/` (chỉ để đọc) chứa: `prompt.txt`, `summary.md`, `changes.txt`,
-  `changes.patch`, `artifacts/`, `transcript.jsonl`.
+- The workspace is the old task's `work/`.
+- The read-only folder `/sandbox/review/` contains `prompt.txt`, `summary.md`, `changes.txt`,
+  `changes.patch`, `artifacts/` and `transcript.jsonl`.
 
-Reviewer đối chiếu từng yêu cầu và từng claim với diff, **tự chạy lại** các lệnh kiểm tra, rồi
-ghi `artifacts/REVIEW.md`. Dòng đầu của file là `Verdict: PASS | PARTIAL | FAIL`, được đọc vào
-`status.json` (`verdict`, `review_of`). Task cũ thì có thêm danh sách `reviews`.
-`./agent review` trả exit code 0 khi verdict là `PASS`, ngược lại trả 1.
+The reviewer checks every requirement and every claim against the diff, **re-runs** the checks itself, and
+writes `artifacts/REVIEW.md`. The file's first line is `Verdict: PASS | PARTIAL | FAIL`, which is read into
+`status.json` (`verdict`, `review_of`). The old task gets a `reviews` list.
+`./agent review` exits with 0 when the verdict is `PASS`, and 1 otherwise.
 
-HTTP: `POST /tasks/<id>/review` (body tuỳ chọn: `policy`, `provider`, `model`, `thinking`),
+HTTP: `POST /tasks/<id>/review` (optional body: `policy`, `provider`, `model`, `thinking`),
 `GET /tasks/<id>/patch`, `GET /tasks/<id>/artifacts.tar.gz`.

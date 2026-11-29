@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="680" viewBox="0 0 1280 680" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#4b5563"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d64545"/>
+    </marker>
+    <style>
+      .t  { font-size: 16px; font-weight: 700; fill: #111827; }
+      .s  { font-size: 12.5px; fill: #374151; }
+      .g  { font-size: 13px; font-weight: 600; fill: #6b7280; letter-spacing: .4px; }
+      .l  { font-size: 11.5px; fill: #4b5563; }
+      .lr { font-size: 11.5px; fill: #b42318; font-weight: 600; }
+      .line { stroke: #4b5563; stroke-width: 1.6; fill: none; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="680" rx="16" fill="#ffffff"/>
+  <text x="40" y="46" font-size="22" font-weight="700" fill="#111827">tqt-safety-agent</text>
+  <text x="232" y="46" font-size="15" fill="#6b7280">architecture: AI coding agents in a zero-secret, deny-all sandbox</text>
+
+  <!-- Developer machine -->
+  <rect x="30" y="76" width="250" height="534" rx="12" fill="#faf8ff" stroke="#c9bdf7"/>
+  <text x="46" y="100" class="g">DEVELOPER MACHINE</text>
+
+  <rect x="50" y="122" width="210" height="112" rx="10" fill="#f1ecfd" stroke="#7a5af5" stroke-width="1.5"/>
+  <text x="66" y="148" class="t">tqt-agent CLI</text>
+  <text x="66" y="172" class="s">Go · Linux / macOS / Windows</text>
+  <text x="66" y="192" class="s">preflight Q&amp;A · live progress</text>
+  <text x="66" y="212" class="s">lease: stops task if CLI dies</text>
+
+  <rect x="50" y="310" width="210" height="100" rx="10" fill="#f1ecfd" stroke="#7a5af5" stroke-width="1.5"/>
+  <text x="66" y="336" class="t">Your project</text>
+  <text x="66" y="360" class="s">--workspace DIR</text>
+  <text x="66" y="380" class="s">your edits are never overwritten</text>
+  <text x="66" y="398" class="s">(conflicts → file.agent-&lt;id&gt;)</text>
+
+  <rect x="50" y="480" width="210" height="100" rx="10" fill="#f1ecfd" stroke="#7a5af5" stroke-width="1.5"/>
+  <text x="66" y="506" class="t">HTTP client</text>
+  <text x="66" y="530" class="s">REST API: upload, tasks,</text>
+  <text x="66" y="550" class="s">events, changes, output</text>
+  <text x="66" y="568" class="s">via SSH tunnel / Tailscale</text>
+
+  <!-- CLI <-> project -->
+  <path d="M120,234 L120,308" class="line" marker-end="url(#arrow)"/>
+  <path d="M190,308 L190,236" class="line" marker-end="url(#arrow)"/>
+  <text x="58" y="276" class="l">stage</text>
+  <text x="58" y="290" class="l">(tar)</text>
+  <text x="198" y="276" class="l">3-way</text>
+  <text x="198" y="290" class="l">merge</text>
+
+  <!-- Docker stack -->
+  <rect x="310" y="76" width="620" height="534" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="326" y="100" class="g">DOCKER COMPOSE STACK · BINDS 127.0.0.1 ONLY</text>
+
+  <rect x="330" y="122" width="270" height="138" rx="10" fill="#e8f0fe" stroke="#4c7bd9" stroke-width="1.5"/>
+  <text x="346" y="148" class="t">Orchestrator (Go)</text>
+  <text x="346" y="172" class="s">HTTP API :3000 + CLI commands</text>
+  <text x="346" y="192" class="s">task lifecycle · sandbox slots</text>
+  <text x="346" y="212" class="s">429 backoff · restart reconcile</text>
+  <text x="346" y="232" class="s">incremental mirror · diff / patch</text>
+
+  <rect x="640" y="122" width="270" height="138" rx="10" fill="#e7f6ec" stroke="#2f9e5b" stroke-width="1.5"/>
+  <text x="656" y="148" class="t">OpenShell gateway</text>
+  <text x="656" y="172" class="s">holds the only real API keys</text>
+  <text x="656" y="192" class="s">YAML policy engine (host, binary, L7)</text>
+  <text x="656" y="212" class="s">egress proxy · key injection</text>
+  <text x="656" y="232" class="s">creates / deletes sandboxes</text>
+
+  <rect x="330" y="480" width="270" height="110" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="346" y="506" class="t">results/tasks/&lt;id&gt;/</text>
+  <text x="346" y="530" class="s">input/ (base) · work/ (result)</text>
+  <text x="346" y="550" class="s">changes.patch · events.jsonl</text>
+  <text x="346" y="570" class="s">status.json · REVIEW.md verdict</text>
+
+  <!-- Sandbox -->
+  <rect x="620" y="310" width="290" height="280" rx="12" fill="#fff8eb" stroke="#d48806" stroke-width="1.8" stroke-dasharray="7 5"/>
+  <text x="636" y="334" class="g" fill="#a15c00">EPHEMERAL SANDBOX · 1 PER TASK</text>
+
+  <rect x="638" y="348" width="254" height="78" rx="9" fill="#ffffff" stroke="#e0a43a"/>
+  <text x="652" y="372" class="t">pi agent harness</text>
+  <text x="652" y="394" class="s">Gemini 4 · uid 1500, non-root</text>
+  <text x="652" y="412" class="s">sees a placeholder key only</text>
+
+  <rect x="638" y="438" width="254" height="78" rx="9" fill="#ffffff" stroke="#e0a43a"/>
+  <text x="652" y="462" class="t">Subagents</text>
+  <text x="652" y="484" class="s">scout ×N (DeepSeek) · planner</text>
+  <text x="652" y="502" class="s">worker · reviewer · verifier</text>
+
+  <text x="638" y="546" class="s">Landlock · seccomp · network namespace</text>
+  <text x="638" y="566" class="s">writes only /sandbox and /tmp</text>
+  <text x="638" y="582" class="s">destroyed when the task ends</text>
+
+  <!-- Stack arrows -->
+  <path d="M600,180 L638,180" class="line" marker-end="url(#arrow)"/>
+  <text x="604" y="172" class="l">CLI</text>
+
+  <path d="M465,260 L465,478" class="line" marker-end="url(#arrow)"/>
+  <text x="473" y="360" class="l">stage input,</text>
+  <text x="473" y="374" class="l">mirror results</text>
+
+  <path d="M560,260 L636,360" class="line" marker-end="url(#arrow)"/>
+  <text x="578" y="296" class="l" text-anchor="end">push harness</text>
+  <text x="590" y="310" class="l" text-anchor="end">+ workspace</text>
+
+  <path d="M700,260 L700,308" class="line" marker-end="url(#arrow)"/>
+  <text x="708" y="290" class="l">enforce policy</text>
+  <path d="M860,310 L860,262" class="line" marker-end="url(#arrow)"/>
+  <text x="800" y="290" class="l">all egress</text>
+
+  <!-- CLI -> orchestrator, HTTP -> orchestrator -->
+  <path d="M260,178 L328,178" class="line" marker-end="url(#arrow)"/>
+  <text x="266" y="170" class="l">compose</text>
+  <text x="266" y="196" class="l">exec</text>
+  <path d="M260,520 C300,520 300,240 328,240" class="line" marker-end="url(#arrow)"/>
+
+  <!-- External -->
+  <rect x="960" y="76" width="290" height="534" rx="12" fill="#f9fafb" stroke="#d1d5db"/>
+  <text x="976" y="100" class="g">EXTERNAL</text>
+
+  <rect x="980" y="122" width="250" height="66" rx="10" fill="#f3f4f6" stroke="#9aa1ab" stroke-width="1.5"/>
+  <text x="996" y="148" class="t">Gemini 4</text>
+  <text x="996" y="170" class="s">Vertex AI (default) / AI Studio</text>
+
+  <rect x="980" y="202" width="250" height="58" rx="10" fill="#f3f4f6" stroke="#9aa1ab" stroke-width="1.5"/>
+  <text x="996" y="228" class="t">DeepSeek</text>
+  <text x="996" y="248" class="s">long-context scouts (optional)</text>
+
+  <rect x="980" y="330" width="250" height="78" rx="10" fill="#f3f4f6" stroke="#9aa1ab" stroke-width="1.5"/>
+  <text x="996" y="356" class="t">npm · PyPI · GitHub</text>
+  <text x="996" y="378" class="s">only if the task's policy allows,</text>
+  <text x="996" y="396" class="s">read-only, per binary</text>
+
+  <rect x="980" y="480" width="250" height="78" rx="10" fill="#fdecec" stroke="#d64545" stroke-width="1.5"/>
+  <text x="996" y="506" class="t" fill="#b42318">Everything else</text>
+  <text x="996" y="528" class="s">denied by default</text>
+  <text x="996" y="546" class="s">(no direct internet access)</text>
+
+  <path d="M910,155 L978,155" class="line" marker-end="url(#arrow)"/>
+  <text x="914" y="147" class="l">real key</text>
+  <path d="M910,232 L978,232" class="line" marker-end="url(#arrow)"/>
+  <path d="M910,250 L978,360" class="line" marker-end="url(#arrow)"/>
+  <text x="914" y="352" class="l">allowlist</text>
+
+  <path d="M910,520 L976,520" stroke="#d64545" stroke-width="1.8" stroke-dasharray="5 4" fill="none" marker-end="url(#arrow-red)"/>
+  <g stroke="#d64545" stroke-width="2.4"><line x1="936" y1="510" x2="952" y2="526"/><line x1="952" y1="510" x2="936" y2="526"/></g>
+
+  <!-- Footer -->
+  <text x="40" y="646" font-size="13.5" fill="#374151"><tspan font-weight="700">Secrets never enter the sandbox</tspan> · deny-all network by default · one throwaway sandbox per task · independent review with a PASS / PARTIAL / FAIL verdict</text>
+</svg>

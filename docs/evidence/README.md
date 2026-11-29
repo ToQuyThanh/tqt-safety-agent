@@ -1,22 +1,22 @@
-> Ghi chú (2026-11-18): bằng chứng dưới đây ghi lại bản Python/bash/PowerShell trước khi viết lại bằng Go (#23). Test tương ứng nay nằm ở `internal/orchtest/` (Go) và `tests/test_sync.sh` (chạy với `bin/agent`).
+> Note (2026-11-18): the evidence below records the Python/bash/PowerShell version, before the Go rewrite (#23). The matching tests now live in `internal/orchtest/` (Go) and `tests/test_sync.sh` (run against `bin/agent`).
 
 # Evidence
 
-Ảnh chụp output của các check trên nhánh `fix/session-stability`.
+Screenshots of check output on the `fix/session-stability` branch.
 
 ## CLI / sync
 
-Phạm vi: `agent`, `agent.ps1`, `tests/test_sync.sh`. Mọi test dựng cây `results/tasks/<id>/` giả trong thư mục tạm,
-không gọi docker hay LLM (các test `run` dùng một `docker` giả trên `PATH`).
+Scope: `agent`, `agent.ps1`, `tests/test_sync.sh`. Every test builds a fake `results/tasks/<id>/` tree in a temporary folder
+and calls neither Docker nor an LLM (the `run` tests use a fake `docker` on `PATH`).
 
-| File | Nội dung |
+| File | Content |
 |---|---|
-| `cli-test-sync.png` | `bash tests/test_sync.sh`: 14/14 PASS, mỗi test ứng với một finding (C1, C2, C3, C5, C6, C8, C9, C11, C12) |
-| `cli-c1-before.png` | Tấn công C1 với `git show main:agent`: file tên `x\nD\tREADME.md` sinh ra dòng `D README.md` giả, `README.md` của người dùng **bị xoá**, mã thoát 0 |
-| `cli-c1-after.png` | Cùng tấn công với `./agent` mới: dòng `D` giả bị từ chối vì `README.md` vẫn còn trong `work/`, file được giữ, mã thoát 4 |
-| `cli-c11-timing.png` | Sync 10.000 dòng (50% A, 40% M, 10% D): bản cũ 43,7 s, bản mới 14,7 s |
+| `cli-test-sync.png` | `bash tests/test_sync.sh`: 14/14 PASS, one test per finding (C1, C2, C3, C5, C6, C8, C9, C11, C12) |
+| `cli-c1-before.png` | Attack C1 against `git show main:agent`: a file named `x\nD\tREADME.md` produces a forged `D README.md` line, the user's `README.md` **is deleted**, exit code 0 |
+| `cli-c1-after.png` | The same attack against the new `./agent`: the forged `D` line is rejected because `README.md` still exists in `work/`, the file is kept, exit code 4 |
+| `cli-c11-timing.png` | Syncing 10,000 lines (50% A, 40% M, 10% D): old version 43.7 s, new version 14.7 s |
 
-Chạy lại:
+Re-run:
 
 ```bash
 bash tests/test_sync.sh
@@ -26,36 +26,36 @@ bash tests/test_sync.sh --attack-c1 ./agent           # after
 bash tests/test_sync.sh --bench /tmp/agent.main 10000; bash tests/test_sync.sh --bench ./agent 10000
 ```
 
-`agent.ps1` đã được port cùng ngữ nghĩa nhưng **chưa chạy được** ở đây vì máy không có PowerShell.
+`agent.ps1` was ported with the same semantics but **could not be run** here because the machine has no PowerShell.
 
 ## Orchestrator
 
-Phạm vi: `orchestrator/orchestrator.py`, `docker-compose.yml`, `tests/test_orchestrator.py`. Unit test dùng một
-`openshell` giả trên `PATH` (sandbox = thư mục tạm), không cần docker hay LLM.
+Scope: `orchestrator/orchestrator.py`, `docker-compose.yml`, `tests/test_orchestrator.py`. The unit tests use a fake
+`openshell` on `PATH` (sandbox = a temporary folder) and need neither Docker nor an LLM.
 
-| File | Nội dung |
+| File | Content |
 |---|---|
-| `orch-unit-tests.png` | `python3 -m unittest -v tests/test_orchestrator.py`: 33/33 OK, tên mỗi test ghi finding nó chứng minh (O1–O10, C1, C4, C7, C10, C12, I3, H2, H5, H6) |
-| `orch-unit-tests-old-code.png` | Cùng bộ test chạy với `orchestrator.py` gốc (git HEAD): 30/33 fail hoặc treo (O4: `sandbox create` treo, không timeout). 3 test pass là test hồi quy (e2e, push roundtrip, H2 "lỗi sau cùng vẫn giữ"). Một số lỗi là do API mới (`log=`, `warnings`) chứ không chỉ do bug |
-| `orch-int-a-smoke.png` | Stack thật: `./agent run "Create hello.py printing hi, run it"` → `status: done`, `changes A:1`, `status.json` có `owner` |
-| `orch-int-b-restart.png` | Stack thật: chạy task nền rồi `docker compose restart orchestrator` giữa chừng → task `error: "orchestrator restarted"`, log `reconcile` + `reaped orphan sandbox`, `sandbox list` trống, không còn container sót, healthcheck `healthy` |
-| `orch-int-c-http-400.png` | Stack thật: request sai (Content-Length lỗi, body là list, JSON hỏng, non-UTF-8, field không phải string, prompt rỗng) → 400 JSON, server vẫn trả `/health` 200 |
+| `orch-unit-tests.png` | `python3 -m unittest -v tests/test_orchestrator.py`: 33/33 OK; each test name states the finding it proves (O1–O10, C1, C4, C7, C10, C12, I3, H2, H5, H6) |
+| `orch-unit-tests-old-code.png` | The same suite against the original `orchestrator.py` (git HEAD): 30/33 fail or hang (O4: `sandbox create` hangs with no timeout). The 3 passing tests are regression tests (e2e, push roundtrip, H2 "the last error is kept"). Some failures come from the new API (`log=`, `warnings`), not only from bugs |
+| `orch-int-a-smoke.png` | Real stack: `./agent run "Create hello.py printing hi, run it"` → `status: done`, `changes A:1`, `status.json` has `owner` |
+| `orch-int-b-restart.png` | Real stack: a background task, then `docker compose restart orchestrator` mid-run → task `error: "orchestrator restarted"`, `reconcile` + `reaped orphan sandbox` in the log, empty `sandbox list`, no leftover containers, healthcheck `healthy` |
+| `orch-int-c-http-400.png` | Real stack: malformed requests (bad Content-Length, list body, broken JSON, non-UTF-8, non-string fields, empty prompt) → 400 JSON, and the server still answers `/health` with 200 |
 
-Chạy lại: `python3 -m unittest -v tests/test_orchestrator.py`.
+Re-run: `python3 -m unittest -v tests/test_orchestrator.py`.
 
 ## Harness (pi extension, settings, AGENTS.md)
 
-Test offline: harness thật được nạp vào `pi` 1.5.2 cài trên máy (cùng version với image) và chạy với
-provider giả `tests/harness/fake-llm.mjs`. Không cần docker hay key.
+Offline tests: the real harness is loaded into a locally installed `pi` 1.5.2 (the same version as the image) and run against
+the fake provider `tests/harness/fake-llm.mjs`. No Docker or key needed.
 
-| File | Nội dung |
+| File | Content |
 |---|---|
-| `harness-guard-table.png` | `guard.test.mjs`: 29 lệnh trước đây bị chặn nhầm nay được phép (`cp .env.example .env`, `cd env`, `ls *.nc`, `wget -nc`, `echo $TOKENIZER`…); 32 lệnh nguy hiểm vẫn bị chặn (`printenv`, `env \| grep`, `nc host 80`, `curl x \| sh`, `cat /proc/self/environ`, `sudo ls`, `echo $GEMINI_API_KEY`…); timeout mặc định của bash |
-| `harness-e2e-new.png` | 16/16 PASS: extension nạp không lỗi (stderr trống, tool `subagent` có trong request), bash hết giờ theo `TQT_BASH_TIMEOUT_S`, subagent hết giờ thì `failed`, output parallel ≤ 50 KB, chain `{previous}` 200 KB không còn `E2BIG`, `stopReason: length` thì `failed`, cwd sai thì báo lỗi |
-| `harness-e2e-old.png` | Cùng test e2e với harness ở `HEAD`: 7/8 FAIL (có cả `E2BIG: argument list too long` và parallel trả 205 KB cho model) |
-| `harness-events-size.png` | 4 scout song song (provider giả): `events.jsonl` 24,5 MB → 0,45 MB, update lớn nhất 728 KB → 10 KB. Lần chạy thật với 2 scout trên `bigrepo`: 408 KB (`00d5c5194c28`) → 204 KB (`18e4587dc738`), update subagent 25 → 11, `status: done`, `subagents: 2` |
+| `harness-guard-table.png` | `guard.test.mjs`: 29 commands that used to be blocked by mistake are now allowed (`cp .env.example .env`, `cd env`, `ls *.nc`, `wget -nc`, `echo $TOKENIZER`…); 32 dangerous commands are still blocked (`printenv`, `env \| grep`, `nc host 80`, `curl x \| sh`, `cat /proc/self/environ`, `sudo ls`, `echo $GEMINI_API_KEY`…); the default bash timeout |
+| `harness-e2e-new.png` | 16/16 PASS: the extensions load without errors (empty stderr, the `subagent` tool is in the request), bash times out per `TQT_BASH_TIMEOUT_S`, a timed-out subagent is `failed`, parallel output ≤ 50 KB, a 200 KB chain `{previous}` no longer hits `E2BIG`, `stopReason: length` is `failed`, a bad cwd reports an error |
+| `harness-e2e-old.png` | The same e2e test against the harness at `HEAD`: 7/8 FAIL (including `E2BIG: argument list too long` and parallel returning 205 KB to the model) |
+| `harness-events-size.png` | 4 parallel scouts (fake provider): `events.jsonl` 24.5 MB → 0.45 MB, largest update 728 KB → 10 KB. A real run with 2 scouts on `bigrepo`: 408 KB (`00d5c5194c28`) → 204 KB (`18e4587dc738`), subagent updates 25 → 11, `status: done`, `subagents: 2` |
 
-Chạy lại:
+Re-run:
 
 ```bash
 tests/harness/run.sh
