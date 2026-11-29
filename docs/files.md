@@ -1,94 +1,94 @@
-# Đưa file vào và lấy kết quả ra
+# Getting files in and results out
 
-Mỗi task có một workspace riêng là `/sandbox/work` bên trong sandbox. Mọi thứ bạn đưa vào đều nằm ở đó. `results/tasks/<id>/work/` luôn được giữ **giống hệt** `/sandbox/work`: với `run` là lúc task kết thúc, với `chat` là liên tục mỗi vài giây. Khi xong, thay đổi được đồng bộ ngược về thư mục `--workspace` của bạn, rồi sandbox bị xoá.
+Each task has its own workspace, `/sandbox/work` inside the sandbox. Everything you send in ends up there. `results/tasks/<id>/work/` is always kept **identical** to `/sandbox/work`: for `run` at the moment the task ends, for `chat` continuously every few seconds. When the task finishes, the changes are synced back into your `--workspace` folder and the sandbox is deleted.
 
 ```
 --workspace DIR ──(tar stream)──► results/tasks/<id>/input/ ──(tar)──► /sandbox/work (+ git baseline)
-      ▲                                                                   │ agent làm việc
-      │ sync 3 chiều (base = input/)                                      │ mirror tăng dần (chat: mỗi 5s)
+      ▲                                                                   │ agent works
+      │ 3-way sync (base = input/)                                        │ incremental mirror (chat: every 5s)
       └──────────────────── results/tasks/<id>/work/ ◄────────────────────┘
 ```
 
-Wrapper stream tar thẳng vào `input/` (`orchestrator stage`), không còn file `results/.incoming/<id>.tar` hay thư mục `uploads/` trung gian cho CLI. Chiều kéo về là **tăng dần**: sandbox giữ danh sách file theo từng generation, chỉ file đổi (ctime mới hơn) hoặc mới thêm mới được truyền; các file còn lại trong `work/` là hard link tới bản trước (và tới `input/` nếu chưa đổi), nên mỗi lần mirror chỉ tốn đúng phần thay đổi.
+The CLI streams a tar straight into `input/` (`orchestrator stage`); there is no intermediate `results/.incoming/<id>.tar` file or `uploads/` folder for the CLI. The pull back is **incremental**: the sandbox keeps a per-generation file list, and only changed files (newer ctime) or new files are transferred. All other files in `work/` are hard links to the previous copy (and to `input/` if unchanged), so each mirror costs only the size of the changes.
 
-**Git baseline.** Nếu workspace chưa có `.git`, orchestrator chạy `git init` trong sandbox và tạo commit đầu "workspace snapshot (before task)" chứa đúng những gì bạn đã upload, để agent (và subagent `reviewer`) dùng `git status` / `git diff`. `.git` (ở mọi độ sâu) không bao giờ được kéo về `work/`, không xuất hiện trong `changes.txt` và không bao giờ được sync vào `--workspace`.
+**Git baseline.** If the workspace has no `.git`, the orchestrator runs `git init` in the sandbox and creates an initial commit "workspace snapshot (before task)" containing exactly what you uploaded, so the agent (and the `reviewer` subagent) can use `git status` / `git diff`. `.git` (at any depth) is never pulled back into `work/`, never appears in `changes.txt` and is never synced into `--workspace`.
 
-## 1. CLI (`./agent`), chạy trên máy đặt stack
+## 1. CLI (`./agent`), on the machine running the stack
 
-| Cờ | Ý nghĩa | Vị trí trong sandbox |
+| Flag | Meaning | Location in the sandbox |
 |---|---|---|
-| `--workspace DIR` | Nội dung của DIR trở thành workspace (dùng cho project) | `/sandbox/work/*` |
-| `--input PATH` | Thêm một file hoặc thư mục, dùng lặp lại được. **Không** được đồng bộ ngược | `/sandbox/work/<tên>` |
-| `--no-sync` | Không ghi thay đổi ngược về `--workspace` (chỉ xem trong `results/`) | |
-| `--repo URL` | Orchestrator `git clone --depth 1` (chỉ `https://`) | `/sandbox/work/repo` |
+| `--workspace DIR` | The contents of DIR become the workspace (for projects) | `/sandbox/work/*` |
+| `--input PATH` | Adds a file or folder; can be repeated. **Not** synced back | `/sandbox/work/<name>` |
+| `--no-sync` | Do not write changes back to `--workspace` (inspect them in `results/` only) | |
+| `--repo URL` | The orchestrator runs `git clone --depth 1` (`https://` only) | `/sandbox/work/repo` |
 
 ```bash
-# Làm việc trên một project
-./agent run "Chạy test và sửa lỗi" --workspace ~/code/myapp --policy python
+# Work on a project
+./agent run "Run the tests and fix the failures" --workspace ~/code/myapp --policy python
 
-# Thêm vài file dữ liệu
-./agent run "Tóm tắt báo cáo và tính trung bình cột score" \
+# Add a few data files
+./agent run "Summarize the report and compute the mean of the score column" \
   --input ~/Downloads/report.pdf --input ./scores.csv
 
-# Kết hợp được: project + file bổ sung
-./agent run "Áp dụng spec mới" --workspace ./myapp --input ./spec-v2.md
+# They combine: a project plus extra files
+./agent run "Apply the new spec" --workspace ./myapp --input ./spec-v2.md
 ```
 
-- Khi đóng gói, wrapper **bỏ qua** `.git`, `node_modules`, `.venv` và `__pycache__`.
-- Nếu `--workspace` nằm trong một git repo, wrapper chỉ gửi các file git không ignore (tracked và untracked,
-  theo `git ls-files -co --exclude-standard`). Thư mục build hay cache trong `.gitignore` không được gửi
-  và cũng không bị sync đè. Muốn gửi toàn bộ: `--all-files`.
-- Giới hạn dung lượng mặc định là 4096 MB (`MAX_UPLOAD_MB` trong `.env`). Đây chỉ là giới hạn để bảo vệ ổ đĩa.
+- When packing, the CLI **skips** `.git`, `node_modules`, `.venv` and `__pycache__`.
+- If `--workspace` is inside a git repo, the CLI sends only the files git does not ignore (tracked and untracked,
+  per `git ls-files -co --exclude-standard`). Build and cache folders listed in `.gitignore` are not sent
+  and are never overwritten by the sync. To send everything: `--all-files`.
+- The default size limit is 4096 MB (`MAX_UPLOAD_MB` in `.env`). It only exists to protect the disk.
 
-### Codebase lớn
+### Large codebases
 
-`openshell sandbox exec` (0.1.8) từ chối stdin lớn hơn 4 MiB. `sandbox upload` thì cần `ssh` và một user
-trong `/etc/passwd` cho uid của orchestrator. Vì vậy orchestrator nén workspace (`tar | gzip -1`),
-chia thành từng khúc 3 MiB, nối lại trong sandbox rồi mới giải nén. Kích thước workspace không còn bị giới hạn,
-đã test với khoảng 44 MB (38 MiB sau nén, 13 khúc). Chiều kéo về (stdout) không bị giới hạn.
+`openshell sandbox exec` (0.1.8) rejects stdin larger than 4 MiB, and `sandbox upload` needs `ssh` and an `/etc/passwd`
+entry for the orchestrator's uid. So the orchestrator compresses the workspace (`tar | gzip -1`),
+splits it into 3 MiB chunks, joins them in the sandbox and then extracts. Workspace size is no longer limited;
+this was tested with about 44 MB (38 MiB compressed, 13 chunks). The pull back (stdout) has no limit.
 
-- `input/`, `work/` và các snapshot live dùng hard link nên không tốn thêm dung lượng đĩa.
-- Bước so sánh bỏ qua việc tính hash cho file giữ nguyên kích thước và mtime (tar giữ mtime khi đẩy vào và kéo về).
-- `chat` tự giãn chu kỳ mirror: thời gian kéo workspace về chiếm tối đa khoảng 1/4 thời gian.
-- Với codebase lớn, nên để agent giao việc quét file cho các subagent `scout` chạy song song,
-  xem [subagents.md](subagents.md).
-- File tar được giải nén bằng `tarfile` với `filter="data"`. Các entry có đường dẫn tuyệt đối, `..`, link trỏ ra ngoài hoặc device file đều bị từ chối.
+- `input/`, `work/` and the live snapshots use hard links, so they take no extra disk space.
+- The diff step skips hashing for files whose size and mtime are unchanged (tar preserves mtime in both directions).
+- `chat` stretches its mirror interval so that pulling the workspace takes at most about 1/4 of the time.
+- For large codebases, let the agent delegate file scanning to parallel `scout` subagents,
+  see [subagents.md](subagents.md).
+- Tar files are extracted with `tarfile` using `filter="data"`. Entries with absolute paths, `..`, links pointing outside or device files are rejected.
 
-Kết quả nằm ở:
+Results are stored in:
 
 ```
 results/tasks/<id>/
-├── status.json     trạng thái (+ tiến độ live: state, progress), model/policy/profile, summary, usage (token, cost)
-├── events.jsonl    toàn bộ event của pi (tool call, message…) để audit
-├── stderr.log      stderr của pi + cảnh báo của tar khi kéo kết quả về (file không đọc được bị bỏ qua)
-├── input/          workspace TRƯỚC khi agent chạy (base để so sánh / merge)
-├── work/           workspace SAU khi chạy = bản mirror của /sandbox/work  ← kết quả
-├── changes.txt     danh sách thay đổi: A (thêm) / M (sửa) / D (xoá) <TAB> đường dẫn (xem quy ước bên dưới)
-├── changes.patch   unified diff của các thay đổi (để review)
-├── prompt.txt      prompt đầy đủ
-├── artifacts/      working files: notes/, logs/, subagents/ (KHÔNG sync về --workspace)
-└── session/        session JSONL của pi
+├── status.json     status (+ live progress: state, progress), model/policy/profile, summary, usage (tokens, cost)
+├── events.jsonl    every pi event (tool calls, messages…) for auditing
+├── stderr.log      pi's stderr + tar warnings from pulling results (unreadable files are skipped)
+├── input/          the workspace BEFORE the agent ran (base for diff / merge)
+├── work/           the workspace AFTER the run = mirror of /sandbox/work  ← the result
+├── changes.txt     list of changes: A (added) / M (modified) / D (deleted) <TAB> path (see the rules below)
+├── changes.patch   unified diff of the changes (for review)
+├── prompt.txt      the full prompt
+├── artifacts/      working files: notes/, logs/, subagents/ (NOT synced to --workspace)
+└── session/        pi's session JSONL
 ```
 
-Xem agent đã đổi gì: `cat results/tasks/<id>/changes.patch`. Kiểm tra lại kết quả bằng
-`./agent review <id>`, xem [subagents.md](subagents.md#working-files-và-review-lại).
+See what the agent changed: `cat results/tasks/<id>/changes.patch`. Re-check the result with
+`./agent review <id>`, see [subagents.md](subagents.md#working-files-and-re-review).
 
-### Theo dõi tiến độ
+### Progress tracking
 
-Trong lúc `pi --mode json` chạy, orchestrator đọc event stream (`events.jsonl`) khoảng mỗi giây
-(`PROGRESS_POLL_SECONDS`) và ghi vào `status.json`:
+While `pi --mode json` runs, the orchestrator reads the event stream (`events.jsonl`) about once per second
+(`PROGRESS_POLL_SECONDS`) and writes to `status.json`:
 
-- `state`: `queued` / `running` / `retrying` (pi đang tự retry lỗi LLM, vd. 429) / `done` / `failed` / `error`.
-  `status` giữ nguyên các giá trị cũ (`queued/running/done/failed/error`; lúc retry vẫn là `running`), nên
-  client cũ đang poll `status` không bị ảnh hưởng.
-- `progress`: `step` (bước hiện tại, vd. `turn 3: running bash`, `retrying (1/3) in 2s: 429 ...`,
+- `state`: `queued` / `running` / `retrying` (pi is retrying an LLM error on its own, e.g. a 429) / `done` / `failed` / `error`.
+  `status` keeps its original values (`queued/running/done/failed/error`; it stays `running` during a retry), so
+  older clients polling `status` are not affected.
+- `progress`: `step` (the current step, e.g. `turn 3: running bash`, `retrying (1/3) in 2s: 429 ...`,
   `saving workspace and session`), `tools_running`, `turns`, `tool_calls`, `tool_errors`, `retries`,
-  `retry` (lần thử, độ trễ, lỗi), `tokens` (`input`/`output`/`total`/`cost`), `elapsed_s`, `settled`
-  và `line` (một dòng tóm tắt cho CLI).
+  `retry` (attempt, delay, error), `tokens` (`input`/`output`/`total`/`cost`), `elapsed_s`, `settled`
+  and `line` (a one-line summary for the CLI).
 
-Pi kết thúc thật sự ở event `agent_settled`; `agent_end` chỉ đóng một lượt chạy (sau đó pi có thể còn retry).
+pi really finishes at the `agent_settled` event; `agent_end` only closes one run (pi may still retry after it).
 
-`./agent run` in một dòng tiến độ ra stderr mỗi khi bước thay đổi (và mỗi 30 s), JSON kết quả cuối vẫn ra stdout:
+`./agent run` prints a progress line to stderr whenever the step changes (and every 30 s); the final result JSON still goes to stdout:
 
 ```
 [00:03] running  preparing sandbox
@@ -96,158 +96,158 @@ Pi kết thúc thật sự ở event `agent_settled`; `agent_end` chỉ đóng m
 [00:14] retrying retrying (1/3) in 2s: 429 RESOURCE_EXHAUSTED ... | turns 2, tool calls 2, ...
 ```
 
-Theo dõi một task đang chạy từ terminal khác: `./agent status <id> --follow` (in tiến độ tới khi xong,
-rồi `status: <state>`). `./agent status <id>` không có `--follow` vẫn in nguyên `status.json`.
-`AGENT_PROGRESS=0` tắt dòng tiến độ của `run`; `AGENT_PROGRESS_INTERVAL` (giây, mặc định 1) và
-`AGENT_PROGRESS_HEARTBEAT` (mặc định 30) chỉnh tần suất. `agent.bat` có cùng hành vi (cùng một CLI Go).
+To follow a running task from another terminal: `./agent status <id> --follow` (prints progress until the task ends,
+then `status: <state>`). `./agent status <id>` without `--follow` prints the raw `status.json`.
+`AGENT_PROGRESS=0` turns off `run`'s progress line; `AGENT_PROGRESS_INTERVAL` (seconds, default 1) and
+`AGENT_PROGRESS_HEARTBEAT` (default 30) tune how often it prints. `agent.bat` behaves the same way (it is the same Go CLI).
 
-### Đồng bộ ngược về `--workspace`
+### Sync back to `--workspace`
 
-Khi `run` hoặc `chat` kết thúc, wrapper áp các thay đổi trong `changes.txt` vào thư mục `--workspace`. Cách làm là merge 3 chiều, lấy `input/` làm bản gốc:
+When `run` or `chat` ends, the CLI applies the changes in `changes.txt` to the `--workspace` folder. It does a 3-way merge with `input/` as the base:
 
-| Agent | Bạn (trong lúc agent chạy) | Kết quả trong `--workspace` |
+| Agent | You (while the agent ran) | Result in `--workspace` |
 |---|---|---|
-| Thêm / sửa file | Không đụng vào | Ghi bản của agent |
-| Xoá file | Không đụng vào | Xoá. Thư mục agent đã xoá hẳn, nếu trống ở máy bạn, cũng bị xoá |
-| Thêm / sửa file | Cũng sửa file đó | **Giữ bản của bạn**; bản của agent lưu thành `<file>.agent-<id>` |
-| Sửa file | Đã xoá file đó | **Không tạo lại**; bản của agent lưu thành `<file>.agent-<id>` |
-| Xoá file | Đã sửa file đó | Giữ file, báo lại |
-| Đổi thư mục `a/` thành file `a` (hoặc ngược lại) | Không đụng vào `a` | Thay đúng kiểu mới |
-| Đổi thư mục `a/` thành file `a` | Có thêm/sửa file trong `a/` | Giữ `a/` của bạn; file của agent lưu thành `a.agent-<id>` |
+| Added / modified a file | Did not touch it | The agent's version is written |
+| Deleted a file | Did not touch it | Deleted. A folder the agent removed entirely is also removed if it is empty on your side |
+| Added / modified a file | Also edited that file | **Your version is kept**; the agent's version is saved as `<file>.agent-<id>` |
+| Modified a file | Deleted that file | **Not recreated**; the agent's version is saved as `<file>.agent-<id>` |
+| Deleted a file | Edited that file | The file is kept and reported |
+| Turned folder `a/` into file `a` (or the reverse) | Did not touch `a` | Replaced with the new type |
+| Turned folder `a/` into file `a` | Added/edited files in `a/` | Your `a/` is kept; the agent's file is saved as `a.agent-<id>` |
 
-- Các thư mục không được upload (`.git`, `node_modules`, `.venv`, `__pycache__`) không bao giờ bị động tới.
-- File đưa vào bằng `--input` không được chép ngược vào workspace. Vì vậy tên của `--input` **không được trùng**
-  với một mục ở cấp cao nhất của `--workspace` (và hai `--input` không được trùng tên). Nếu trùng, wrapper dừng
-  ngay trước khi upload và báo lỗi, vì nếu chạy tiếp thì thay đổi của agent trên mục đó sẽ bị bỏ qua.
-- Các bản `<file>.agent-<id>` (`<id>` gồm 12 ký tự hex) **không được upload** ở lần chạy sau. Hãy tự xem rồi xoá chúng.
-- Áp lại bằng tay, hoặc áp vào một thư mục khác: `./agent sync <task-id> <dir>` (Windows: `.\agent.bat sync <task-id> <dir>`).
-  Biến môi trường `AGENT_RESULTS_DIR` đổi thư mục `results` mà lệnh `sync` đọc (dùng cho test).
-- Trong lúc `chat`, `results/tasks/<id>/work/` và `session/` được cập nhật mỗi `CHAT_SYNC_SECONDS` giây (mặc định 5, đặt `0` để chỉ cập nhật khi thoát). Với `--workspace`, thay đổi cũng được áp vào thư mục của bạn trong lúc chat, xem mục dưới.
+- Folders that are not uploaded (`.git`, `node_modules`, `.venv`, `__pycache__`) are never touched.
+- Files sent with `--input` are not copied back into the workspace. So an `--input` name **must not match**
+  a top-level entry of `--workspace` (and two `--input`s must not share a name). On a clash, the CLI stops
+  before uploading and reports an error, because otherwise the agent's changes to that entry would be dropped.
+- `<file>.agent-<id>` copies (`<id>` is 12 hex characters) are **not uploaded** on the next run. Review and delete them yourself.
+- To re-apply by hand, or apply to a different folder: `./agent sync <task-id> <dir>` (Windows: `.\agent.bat sync <task-id> <dir>`).
+  The `AGENT_RESULTS_DIR` environment variable changes the `results` folder that `sync` reads (used by tests).
+- During `chat`, `results/tasks/<id>/work/` and `session/` are updated every `CHAT_SYNC_SECONDS` seconds (default 5; `0` updates only on exit). With `--workspace`, changes are also applied to your folder during the chat, see below.
 
-### Live sync trong lúc chat
+### Live sync during chat
 
-Với `./agent chat --workspace DIR` (không có `--no-sync`), sau mỗi lần mirror orchestrator ghi một snapshot `results/tasks/<id>/live/<seq>/` (hard link, `000000` là `input/`) cùng `live/<seq>.changes` (định dạng như `changes.txt`). Một vòng lặp nền của wrapper, cứ ~2 giây, áp từng snapshot theo thứ tự vào `DIR` bằng cùng quy tắc merge 3 chiều ở trên (base = snapshot trước), rồi xoá snapshot đã áp. Vòng lặp **không ghi ra terminal**; log nằm ở `results/tasks/<id>/live-sync.log`. Xung đột vẫn tạo `<file>.agent-<id>`.
+With `./agent chat --workspace DIR` (without `--no-sync`), after each mirror the orchestrator writes a snapshot `results/tasks/<id>/live/<seq>/` (hard links; `000000` is `input/`) together with `live/<seq>.changes` (same format as `changes.txt`). A background loop in the CLI, every ~2 seconds, applies each snapshot in order to `DIR` with the same 3-way merge rules as above (base = the previous snapshot), then deletes the applied snapshot. The loop **does not write to the terminal**; its log is `results/tasks/<id>/live-sync.log`. Conflicts still produce `<file>.agent-<id>`.
 
-#### Chiều ngược lại: sửa của bạn → agent
+#### The other direction: your edits → the agent
 
-Trong lúc chat, file bạn sửa trong `DIR` (sửa tay, editor, `git pull`, thêm/xoá file) cũng được gửi lên `/sandbox/work`. Mỗi vòng (~2 giây), cùng vòng lặp nền đó:
+During a chat, files you change in `DIR` (by hand, in an editor, with `git pull`, adding or deleting files) are also sent to `/sandbox/work`. On each round (~2 seconds), the same background loop:
 
-1. Tìm các file thường có mtime mới hơn vòng trước và khác snapshot vừa áp, cùng các file của snapshot đã có trong `DIR` ở vòng trước nhưng nay đã bị xoá.
-2. Lọc giống bước upload: bỏ `.git`, `node_modules`, `.venv`, `__pycache__`, `.pytest_cache`, `<file>.agent-<id>` và tên `--input`. Với git repo thì chỉ giữ file git không ignore (trừ khi có `--all-files`). Symlink không được gửi.
-3. Ghi một batch `results/tasks/<id>/push/<n>/` gồm `rows` (định dạng `changes.txt`), `new/` (bản của bạn) và `base/` (bản trong snapshot). Mỗi lúc chỉ có một batch đang chờ.
+1. Finds regular files whose mtime is newer than the previous round and that differ from the snapshot just applied, plus files from the snapshot that were in `DIR` last round but have since been deleted.
+2. Filters them like the upload step: skips `.git`, `node_modules`, `.venv`, `__pycache__`, `.pytest_cache`, `<file>.agent-<id>` and `--input` names. In a git repo it keeps only files git does not ignore (unless `--all-files` is set). Symlinks are not sent.
+3. Writes a batch `results/tasks/<id>/push/<n>/` containing `rows` (`changes.txt` format), `new/` (your version) and `base/` (the snapshot version). Only one batch is pending at a time.
 
-Ở lần mirror kế tiếp (mỗi `CHAT_SYNC_SECONDS` giây), orchestrator áp batch vào sandbox, kiểm tra 3 chiều ngay **bên trong sandbox**:
+On the next mirror (every `CHAT_SYNC_SECONDS` seconds), the orchestrator applies the batch to the sandbox with a 3-way check done **inside the sandbox**:
 
-| Trạng thái file trong sandbox | Kết quả |
+| State of the file in the sandbox | Result |
 |---|---|
-| vẫn giống `base` (hoặc giống lần bạn đẩy trước) | ghi bản của bạn / xoá theo bạn |
-| đã giống bản của bạn | không làm gì |
-| agent đã sửa từ sau `base` | **conflict**: không ghi đè gì; bản của bạn giữ nguyên trong `DIR`, bản của agent về sau qua live sync thành `<file>.agent-<id>` |
-| là thư mục, symlink, hoặc có thư mục cha là symlink | conflict, không ghi |
+| still equal to `base` (or to your previous push) | your version is written / deleted as you did |
+| already equal to your version | nothing to do |
+| the agent changed it since `base` | **conflict**: nothing is overwritten; your version stays in `DIR`, and the agent's version later arrives through live sync as `<file>.agent-<id>` |
+| a folder, a symlink, or has a symlinked parent | conflict, not written |
 
-Kết quả từng file nằm trong `push/<n>.result` và `live-sync.log` (`> path` = đã gửi, `! path` = conflict). Snapshot kế tiếp có kèm `live/<seq>.echo`: danh sách các dòng chỉ mang lại chính sửa đổi của bạn. Wrapper bỏ qua các dòng này, nên nếu bạn sửa tiếp file trước khi snapshot về thì bản mới hơn không bị ghi đè và không sinh conflict giả.
+Per-file results are in `push/<n>.result` and `live-sync.log` (`> path` = sent, `! path` = conflict). The next snapshot carries `live/<seq>.echo`: the list of rows that only bring back your own edits. The CLI skips those rows, so if you edit the file again before the snapshot arrives, your newer version is not overwritten and no false conflict appears.
 
-Giới hạn:
+Limits:
 
-- File sửa mà vẫn giữ mtime cũ (ví dụ `cp -p`, `touch -r`) không được phát hiện.
-- Sửa đổi trong khoảng ~`CHAT_SYNC_SECONDS` giây cuối trước khi thoát chat có thể chưa kịp lên sandbox. File của bạn vẫn giữ nguyên trong `DIR`; log ghi `push batch ... not answered`.
-- `AGENT_LIVE_PUSH=0` tắt chiều này (chỉ còn agent → `DIR`).
+- Edits that keep the old mtime (e.g. `cp -p`, `touch -r`) are not detected.
+- Edits made in the last ~`CHAT_SYNC_SECONDS` seconds before you leave the chat may not reach the sandbox. Your file still stays as is in `DIR`; the log records `push batch ... not answered`.
+- `AGENT_LIVE_PUSH=0` turns this direction off (agent → `DIR` only).
 
-Khi thoát chat, wrapper đợi vòng lặp áp nốt các snapshot còn lại (tối đa ~60 s, theo `live/DONE`), in một dòng tổng kết kèm đường dẫn log (có số sửa đổi của bạn đã gửi lên agent) rồi xoá `live/` và `push/`. Bước `sync_back` cuối chat không chạy nữa vì base đã đổi theo từng snapshot; mã thoát giữ nguyên (`0` / `3` / `4` / mã của task). `run` vẫn đồng bộ một lần khi kết thúc.
+When you leave the chat, the CLI waits for the loop to apply the remaining snapshots (up to ~60 s, tracked by `live/DONE`), prints a one-line summary with the log path (including how many of your edits were sent to the agent), then deletes `live/` and `push/`. The final `sync_back` step no longer runs after a chat, because the base has moved with each snapshot; the exit code is unchanged (`0` / `3` / `4` / the task's code). `run` still syncs once at the end.
 
-### Tiếp tục một chat (`--resume`)
+### Resuming a chat (`--resume`)
 
 ```bash
-./agent chat --resume <task-id>                    # dùng lại workspace.path đã ghi của task cũ
-./agent chat --resume <task-id> --workspace DIR    # hoặc chỉ định thư mục khác
+./agent chat --resume <task-id>                    # reuse the old task's recorded workspace.path
+./agent chat --resume <task-id> --workspace DIR    # or point at a different folder
 ```
 
-Mỗi chat/run có `--workspace` ghi đường dẫn tuyệt đối vào `results/tasks/<id>/workspace.path`. Khi `--resume X` không kèm `--workspace` và đường dẫn đó vẫn tồn tại, wrapper dùng lại nó (và in ra). Task `X` phải là chat/run đã có `session/`. Task mới được stage từ `--workspace` nếu có, nếu không thì từ `work/` của `X`; `session/` của `X` được đẩy vào sandbox và pi chạy với `--continue` (cwd vẫn là `/sandbox/work`). Profile, policy, provider, model, thinking mặc định lấy từ `status.json` của `X`, đặt cờ để ghi đè. `status.json` của task mới có `resumed_from: X`. Prompt đầu tiên là tùy chọn.
+Every chat or run with `--workspace` records the absolute path in `results/tasks/<id>/workspace.path`. When `--resume X` has no `--workspace` and that path still exists, the CLI reuses it (and prints it). Task `X` must be a chat or run that has a `session/`. The new task is staged from `--workspace` if given, otherwise from `X`'s `work/`; `X`'s `session/` is pushed into the sandbox and pi runs with `--continue` (the cwd is still `/sandbox/work`). Profile, policy, provider, model and thinking default to the values in `X`'s `status.json`; set flags to override them. The new task's `status.json` has `resumed_from: X`. The first prompt is optional.
 
-**An toàn.** Bước sync không tin `changes.txt` (file này sinh ra từ cây file do agent tạo). Mỗi dòng phải có dạng
-`A|M|D<TAB>đường-dẫn`. Đường dẫn phải là đường dẫn tương đối kiểu posix, không có thành phần rỗng, `.` hay `..`,
-và không chứa TAB, CR hay LF. Ngoài ra dòng phải khớp với cây file thật: `A`/`M` cần một file thường trong `work/`,
-`M`/`D` cần file đó trong `input/`, còn `D` thì file không được còn trong `work/`. Dòng nào sai sẽ bị từ chối và tính là lỗi.
-Wrapper không bao giờ ghi hay xoá ngoài `--workspace`, và không ghi xuyên qua symlink: nếu một thư mục cha trong
-workspace là symlink thì dòng đó bị từ chối, còn nếu chính file đích là symlink thì xử lý như xung đột. Một bước lỗi
-(ví dụ file chỉ đọc) không làm dừng cả quá trình. Wrapper luôn in dòng tổng kết `N applied, C conflicts, F failed`.
+**Safety.** The sync step does not trust `changes.txt`, since that file is generated from a file tree the agent created. Every line must have the form
+`A|M|D<TAB>path`. The path must be a relative posix path with no empty, `.` or `..` components,
+and must not contain TAB, CR or LF. The line must also match the real file trees: `A`/`M` need a regular file in `work/`,
+`M`/`D` need the file in `input/`, and for `D` the file must no longer exist in `work/`. Any invalid line is rejected and counted as a failure.
+The CLI never writes or deletes outside `--workspace` and never writes through a symlink: if a parent folder in the
+workspace is a symlink the line is rejected, and if the target file itself is a symlink it is treated as a conflict. A failed step
+(e.g. a read-only file) does not stop the whole process. The CLI always prints a summary line `N applied, C conflicts, F failed`.
 
-**Mã thoát** của `run`, `chat` và `sync`:
+**Exit codes** of `run`, `chat` and `sync`:
 
-| Mã | Ý nghĩa |
+| Code | Meaning |
 |---|---|
-| `0` | Task xong và sync sạch |
-| khác 0 từ task (thường là `1`) | Task lỗi. Ưu tiên mã này dù sync ra sao |
-| `2` | Sai cách dùng (ví dụ `--input` trùng tên) |
-| `3` | Sync có xung đột: đã ghi các bản `<file>.agent-<id>` |
-| `4` | Sync có lỗi: dòng `changes.txt` bị từ chối, copy/xoá thất bại, hoặc thiếu `changes.txt` |
+| `0` | The task finished and the sync was clean |
+| non-zero from the task (usually `1`) | The task failed. This code wins regardless of the sync |
+| `2` | Usage error (e.g. clashing `--input` names) |
+| `3` | The sync had conflicts: `<file>.agent-<id>` copies were written |
+| `4` | The sync had errors: a `changes.txt` line was rejected, a copy/delete failed, or `changes.txt` is missing |
 
-Test của bước sync (không cần docker): `bash tests/test_sync.sh`.
+Tests for the sync step (no Docker needed): `bash tests/test_sync.sh`.
 
-## 2. HTTP API, dùng từ máy khác qua SSH tunnel / Tailscale
+## 2. HTTP API, from another machine over an SSH tunnel / Tailscale
 
 ```bash
-ssh -L 3000:127.0.0.1:3000 user@server     # mở trong cửa sổ riêng
+ssh -L 3000:127.0.0.1:3000 user@server     # keep this open in a separate window
 API=localhost:3000
 ```
 
-**Bước 1: upload** (nhận về `upload_id`):
+**Step 1: upload** (returns an `upload_id`):
 
 ```bash
-# Cả thư mục: gửi một tar hoặc tar.gz
+# A whole folder: send a tar or tar.gz
 tar -czf - -C ~/code/myapp . | curl -X POST --data-binary @- $API/uploads
 # → {"upload_id": "3f2a9c1b7d4e"}
 
-# Một file đơn: gửi raw bytes kèm ?filename=
+# A single file: send the raw bytes with ?filename=
 curl -X POST --data-binary @report.pdf "$API/uploads?filename=report.pdf"
 ```
 
-**Bước 2: tạo task** gắn với upload đó:
+**Step 2: create a task** that uses the upload:
 
 ```bash
 curl -X POST $API/tasks -d '{
-  "prompt": "Review bảo mật",
+  "prompt": "Security review",
   "profile": "security-review",
   "upload_id": "3f2a9c1b7d4e"
 }'
 # → {"id": "b373cdc6e26a", "profile": "...", "policy": "...", "model": "gemini-4-hydrogen"}
 ```
 
-**Bước 3: theo dõi và lấy kết quả**:
+**Step 3: follow it and fetch the result**:
 
 ```bash
 curl $API/tasks/b373cdc6e26a                       # status: queued/running/done/failed/error; state (+ retrying), progress
-curl $API/tasks/b373cdc6e26a/events                # event JSONL của pi
-curl $API/tasks/b373cdc6e26a/changes                # danh sách A/M/D
+curl $API/tasks/b373cdc6e26a/events                # pi's JSONL events
+curl $API/tasks/b373cdc6e26a/changes                # A/M/D list
 curl -o out.tar.gz $API/tasks/b373cdc6e26a/output.tar.gz && tar -xzf out.tar.gz   # = work/
 ```
 
-Mỗi upload có thể dùng cho nhiều task. Mỗi task nhận một bản sao riêng của upload.
-Symlink trỏ ra ngoài upload (đường dẫn tuyệt đối hoặc `..`) bị bỏ qua và liệt kê trong `warnings`
-của response; file thường có đường dẫn `..` vẫn làm cả upload bị từ chối (400).
+An upload can be used by several tasks; each task gets its own copy.
+Symlinks pointing outside the upload (absolute paths or `..`) are skipped and listed in the response's `warnings`;
+a regular file with a `..` path still causes the whole upload to be rejected (400).
 
-## 3. Lưu ý
+## 3. Notes
 
-- Agent chỉ ghi được trong `/sandbox` và `/tmp`. Context chung đã dặn agent để kết quả trong `/sandbox/work`.
-- Không upload secret. Sandbox chặn egress, nhưng nội dung file vẫn được gửi cho Gemini như một phần context.
-- `results/tasks/` không tự dọn. Xoá bằng tay: `rm -rf results/tasks/<id>`. CLI stream thẳng vào `input/` nên không
-  để lại bản tạm. Khi orchestrator khởi động, upload HTTP (`results/uploads/`) và file tạm `results/.incoming/`
-  cũ hơn `UPLOAD_TTL_HOURS` (mặc định 24) bị xoá.
-- `changes.txt`: mỗi dòng `OP<TAB>PATH`, `OP` là `A|M|D`, `PATH` là đường dẫn tương đối kiểu posix, UTF-8, không bắt đầu
-  bằng `/`, không có thành phần rỗng / `.` / `..`, không chứa `\n` `\r` `\t`. File nào có tên vi phạm (vd. tên chứa xuống
-  dòng, tên không phải UTF-8) không được ghi vào `changes.txt` mà được liệt kê trong `skipped_paths` của `status.json`,
-  nên không được sync về `--workspace`. Đổi quyền thực thi (`chmod +x`) cũng tính là `M`.
-- Số sandbox chạy cùng lúc (`MAX_PARALLEL_SANDBOXES`) tính chung cho HTTP API và mọi lệnh `./agent run/chat/review`
-  (khoá file trong `results/.slots/`). Task chờ slot có trạng thái `queued`.
-- Orchestrator khởi động lại (hoặc bị kill) giữa chừng: task đang chạy được ghi `status: error`,
-  `error: "orchestrator restarted"` và sandbox của nó bị xoá khi orchestrator lên lại. Task bị `SIGTERM`/`SIGHUP`
-  ghi `error: "interrupted (SIGTERM)"` (hoặc `SIGHUP`).
-- Dừng `tqt-agent run/chat/review` (Ctrl-C, `kill`, đóng terminal) cũng dừng task trong container: `docker compose exec`
-  không chuyển tín hiệu vào container, nên CLI giữ một "lease" `results/.leases/<id>` (gia hạn mỗi 5 giây). Khi CLI nhận
-  tín hiệu, nó ghi `stop <SIGNAL>`; orchestrator thấy ngay, ghi `error: "interrupted (SIGINT)"`, xoá sandbox và trả slot.
-  Với `run`, Ctrl-C lần đầu chờ việc dọn dẹp xong (vài giây), lần thứ hai thoát ngay (task vẫn được dừng). Nếu CLI chết
-  hẳn (`kill -9`, mất máy), sau `CLIENT_LEASE_SECONDS` giây (mặc định 60) không gia hạn, task bị dừng với
-  `error: "interrupted (the agent CLI went away: ...)"`. Task tạo qua HTTP API không có lease nên không bị ảnh hưởng.
-- Hết `TASK_TIMEOUT_SECONDS`: `status: failed`, `error: "timeout"`, phần việc
-  đã làm vẫn được kéo về `work/`. Câu trả lời cuối bị cắt (`stopReason: length`) cũng là `failed`; lỗi LLM (vd. 429)
-  mà pi đã tự retry thành công thì không tính.
+- The agent can write only in `/sandbox` and `/tmp`. The shared context tells the agent to put results in `/sandbox/work`.
+- Do not upload secrets. The sandbox blocks egress, but file contents are still sent to Gemini as part of the context.
+- `results/tasks/` is not cleaned up automatically. Delete by hand: `rm -rf results/tasks/<id>`. The CLI streams straight into `input/`, so it
+  leaves no temporary copies. When the orchestrator starts, HTTP uploads (`results/uploads/`) and temporary files in `results/.incoming/`
+  older than `UPLOAD_TTL_HOURS` (default 24) are deleted.
+- `changes.txt`: one `OP<TAB>PATH` per line, where `OP` is `A|M|D` and `PATH` is a relative posix path in UTF-8 that does not start
+  with `/`, has no empty / `.` / `..` components, and contains no `\n` `\r` `\t`. Files whose names break these rules (e.g. names with
+  newlines, non-UTF-8 names) are not written to `changes.txt`; they are listed in `skipped_paths` in `status.json`
+  and are therefore not synced to `--workspace`. A change of the executable bit (`chmod +x`) also counts as `M`.
+- The number of concurrent sandboxes (`MAX_PARALLEL_SANDBOXES`) is shared by the HTTP API and every `./agent run/chat/review` command
+  (file locks in `results/.slots/`). A task waiting for a slot is in the `queued` state.
+- If the orchestrator restarts (or is killed) mid-task, running tasks are marked `status: error`,
+  `error: "orchestrator restarted"`, and their sandboxes are deleted when the orchestrator comes back. A task hit by `SIGTERM`/`SIGHUP`
+  records `error: "interrupted (SIGTERM)"` (or `SIGHUP`).
+- Stopping `tqt-agent run/chat/review` (Ctrl-C, `kill`, closing the terminal) also stops the task in the container. `docker compose exec`
+  does not forward signals into the container, so the CLI holds a "lease" `results/.leases/<id>` (renewed every 5 seconds). When the CLI receives
+  a signal, it writes `stop <SIGNAL>`; the orchestrator sees it right away, records `error: "interrupted (SIGINT)"`, deletes the sandbox and frees the slot.
+  With `run`, the first Ctrl-C waits for the cleanup to finish (a few seconds) and a second one exits immediately (the task is still stopped). If the CLI
+  dies outright (`kill -9`, the machine goes away), the task is stopped once the lease has not been renewed for `CLIENT_LEASE_SECONDS` seconds (default 60), with
+  `error: "interrupted (the agent CLI went away: ...)"`. Tasks created through the HTTP API have no lease and are not affected.
+- When `TASK_TIMEOUT_SECONDS` runs out: `status: failed`, `error: "timeout"`; the work done so far is still
+  pulled back into `work/`. A truncated final answer (`stopReason: length`) is also `failed`; LLM errors (e.g. 429)
+  that pi retried successfully do not count.
