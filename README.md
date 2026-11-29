@@ -6,6 +6,15 @@ You give it a prompt and a project folder. It clarifies the task with you, runs 
 
 ![Architecture](docs/architecture.svg)
 
+1. The CLI packs your project and starts a task on the orchestrator.
+2. The orchestrator asks the OpenShell gateway for a fresh sandbox with the task's policy.
+3. The agent harness and the workspace are pushed in; the pi agent runs and can delegate to subagents.
+4. All sandbox traffic leaves through the gateway's egress proxy. The sandbox holds only a placeholder key.
+5. The gateway injects the real API key for Gemini or DeepSeek.
+6. Package registries are reachable only when the task's policy allows them; everything else is blocked.
+7. Changed files are mirrored to `results/` (diff, logs, review verdict), then the sandbox is deleted.
+8. The CLI 3-way merges the changes into your project; your own concurrent edits always win.
+
 ## Highlights
 
 - **Zero secrets in the sandbox:** real API keys stay in the gateway. The agent sees a placeholder, and the egress proxy injects the key on the way out.
